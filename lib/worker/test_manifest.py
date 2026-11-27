@@ -39,12 +39,19 @@ class Test:
         return Path("tests") / self.path.with_stem(self.name)
 
 
+@dataclass(fronze=True)
+class Artifact:
+    name: str
+    variables: list[str]
+
+
 @dataclass(frozen=True)
 class Suite:
     name: str
     action: SuiteAction
     # Can't use a dict here, test order and repeats are meaningful.
     tests: tuple[Test, ...]
+    artifact: Artifact
 
     @property
     def enabled_tests(self) -> tuple[Test, ...]:
@@ -67,6 +74,7 @@ class Flow:
 @dataclass(frozen=True)
 class Manifest:
     """Representation of a tests.toml file and its declared test suites."""
+
     # All TOML-specific parsing and implementation should live in this class.
 
     test_root: Path
@@ -85,6 +93,7 @@ class Manifest:
         data = tomllib.loads(manifest_path.read_text())
         raw_suites = data.get("suites")
         raw_flows = data.get("flows")
+        raw_artifacts = data.get("artifacts")
 
         # Global state - this is the name of the OS being tested
         # and the contents of the DISTRI test variable.
@@ -97,6 +106,15 @@ class Manifest:
         if not isinstance(raw_flows, dict):
             raise TypeError(f"Manifest {manifest_path} must define flows")
 
+        # Validate artifacts, then load
+        artifacts: dict[str, Artifact] = {}
+        for artifact_name, settings in raw_artifacts.items():
+            if not isinstance(artifact_name, str):
+                raise TypeError("Artifact names must be strings")
+            if not isinstance(settings, dict):
+                raise TypeError(f"Artifact {artifact_name!r} must be table")
+            artifacts[artifact_name] = _load_artifacts(artifact_name, settings)
+
         # Validate suites, then load.
         suites: dict[str, Suite] = {}
         for suite_name, settings in raw_suites.items():
@@ -108,6 +126,7 @@ class Manifest:
                 test_root / "tests",
                 suite_name,
                 settings,
+                artifacts,
             )
 
         # Validate flows, then load.
@@ -117,11 +136,7 @@ class Manifest:
                 raise TypeError("Flow names must be strings")
             if not isinstance(settings, dict):
                 raise TypeError(f"Flow {flow_name!r} must be a table")
-            flows[flow_name] = _load_flow(
-                flow_name,
-                settings,
-                suites
-            )
+            flows[flow_name] = _load_flow(flow_name, settings, suites)
 
         return cls(
             test_root=test_root,
@@ -152,11 +167,7 @@ class Manifest:
         return tuple(test for suite in self.suites.values() for test in suite.tests)
 
 
-def _validate_string(
-    data: dict[str, object],
-    key: str,
-    prefix: str
-) -> str:
+def _validate_string(data: dict[str, object], key: str, prefix: str) -> str:
     """
     Return a field from a parsed manifest after validating.
     """
@@ -167,6 +178,22 @@ def _validate_string(
     if not value:
         raise ValueError(f"{prefix} requires non-empty {key!r}")
     return value
+
+
+def _load_artifacts(
+    name: str,
+    settings: dict[str, object],
+) -> Artifact:
+    """
+    Parse a validated artifact table into typed Artifact object.
+    """
+    variables = settings.get("variables", [])  # this is optional
+    if not isinstance(variables, list) or not all(
+        isinstance(variable, str) for variable in variables
+    ):
+        raise TypeError(f"Artifact {name!r} variables must be an array of strings")
+
+    return Artifact(name=name, variables=variables)
 
 
 def _load_flow(
@@ -195,9 +222,7 @@ def _load_flow(
             raise TypeError(f"Flow {name!r} suite names must be strings")
 
         if suite_name not in suites:
-            raise ValueError(
-                f"Flow {name!r} references unknown suite {suite_name!r}"
-            )
+            raise ValueError(f"Flow {name!r} references unknown suite {suite_name!r}")
 
         resolved_suites.append(suites[suite_name])
 
@@ -208,6 +233,7 @@ def _load_suite(
     source_dir: Path,
     name: str,
     settings: dict[str, object],
+    artifacts: dict[str, Artifact],
 ) -> Suite:
     """
     Parse a validated suite table into a typed Suite object.
@@ -219,8 +245,16 @@ def _load_suite(
     if not isinstance(raw_tests, list):
         raise TypeError(f"Suite {name!r} must define a tests array")
 
+    artifact = settings.get("artifact")
+    if not isinstance(artifact, str):
+        raise TypeError(f"Suite {name!r} artifact must be string")
+    if artifact not in artifacts:
+        raise ValueError(f"Sute {name!r} references unknown artifact {artifact!r}")
+
     tests = tuple(_load_test(source_dir, raw_test) for raw_test in raw_tests)
-    return Suite(name=name, action=SuiteAction(action), tests=tests)
+    return Suite(
+        name=name, action=SuiteAction(action), tests=tests, artifact=artifacts[artifact]
+    )
 
 
 def _load_test(source_dir: Path, raw_settings: object) -> Test:
@@ -265,7 +299,9 @@ def _load_test(source_dir: Path, raw_settings: object) -> Test:
     if test.user not in {None, "root", "live", "installed", "plasma_setup"}:
         raise ValueError(f"Unknown test user {test.user!r}")
     if test.instance is not None:
-        if not isinstance(test.instance, str) or not re.fullmatch(r"[\w-]+", test.instance):
+        if not isinstance(test.instance, str) or not re.fullmatch(
+            r"[\w-]+", test.instance
+        ):
             raise ValueError(f"Invalid test instance {test.instance!r}")
         if test.kind is TestKind.OPENQA:
             raise ValueError("Named instances are only supported for SUT tests")
