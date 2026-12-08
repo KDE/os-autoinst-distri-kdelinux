@@ -95,19 +95,25 @@ All paths in `tests.toml` are relative to `tests/`.
 #### Test flows
 
 Suites are run in the order defined in a test flow. For KDE Linux, flows are
-grouped into `install` and `upgrade` flows.
+grouped into `install`, `upgrade` and `rolling-upgrade` flows.
 
 The `install` flow, which verifies the current build installs and runs correctly:
 ```
 install-system -> sanity-test
 ```
 
-The `upgrade` flow, verifies the current build can be upgraded to from the previous build:
+The `upgrade` flow, which verifies the current build can be upgraded to from the previous build:
 ```
 install-system (previous build) -> upgrade-system -> sanity-test
 ```
 
-Both flows are run under each build. Flows are defined as per the below example:
+The `rolling-upgrade` flow runs the same suites as `upgrade`, but starts from an artifact
+published by the flow's last successful run, rather than upgrading from a fresh installation.
+This preserves changes across successful upgrades, ensuring crucial functionality doesn't silently
+break over time for users continuously upgrading their system.
+
+All three flows run for each build, with plain and encrypted installations.
+Flows are defined as per the below example:
 
 ```toml
 [flows.install]
@@ -118,6 +124,147 @@ variables = ["FDE_INSTALL"]
 suites = ["install-system", "upgrade-system", "sanity-test"]
 variables = ["FDE_INSTALL"]
 ```
+
+### Reusable artifacts
+
+An artifact contains a standalone QCOW2 disk and its UEFI variables.
+Artifact state is captured upon completion of a test suite.
+Subsequent runs can, optionally, restore the artifact instead of rerunning the suite that produced it. If no
+artifact is available, the suite runs as normal.
+
+In mock runs, artifacts are not read or written.
+
+#### Naming artifacts
+
+Artifacts can be named with a shorthand based on the suite name:
+
+```toml
+[flows.install]
+suites = ["install-system", "sanity-test"]
+variables = ["FDE_INSTALL"]
+artifact.push = ["install-system"]
+
+[flows.upgrade]
+suites = ["install-system", "upgrade-system", "sanity-test"]
+variables = ["FDE_INSTALL"]
+artifact.pull = "install-system"
+artifact.version = "previous"
+```
+
+To give an artifact its own name, use a table entry explicitly declaring suite relationships:
+
+```toml
+[flows.rolling-upgrade]
+suites = ["install-system", "upgrade-system", "sanity-test"]
+variables = ["FDE_INSTALL"]
+
+artifact.pull = { name = "rolling-system", replaces = "install-system" }
+artifact.version = "previous"
+artifact.push = [{ name = "rolling-system", after = "upgrade-system" }]
+```
+
+| Setting | Definition |
+|---|---|
+| `artifact.pull = "suite"` | Restore the suite's saved state, skipping the suite run. Run the suite if no matching artifact exists. |
+| `artifact.push = ["suite"]` | Capture the state immediately after that suite, using its name. Defaults to an empty array. |
+| `artifact.pull = { name = "state", replaces = "suite" }` | Restore `state` instead of running `suite`. Run the suite if no matching artifact exists. |
+| `artifact.push = [{ name = "state", after = "suite" }]` | Capture the state after `suite`, using the explicit name `state`. Defaults to an empty array. |
+| `artifact.version` | Version of the artifact, which can be `"latest"`, `"previous"`, or an exact quoted build number. Defaults to `"latest"`. |
+| `artifact.keep` | Optional positive integer, defining how many published artifacts are to be retained. Defaults to `3`. |
+
+Only the first suite can be replaced, with at most one pull per flow. Artifact
+names can only contain letters, digits, underscores, or hyphens, and must be unique.
+
+The `promote-artifacts` job in CI waits for all test flows to pass to promote 
+pending artifacts, so broken artifacts are not used for later testing. Failed
+CI discards pending artifacts that did not pass testing.
+
+#### Version selection
+
+Version selectors are as follows, using artifacts in the selected branch:
+
+- `"latest"`: the newest published build.
+- `"previous"`: the newest published build older than the build under test.
+- `"202612010001"`: an exact build version.
+
+An upgrade base must be older than the target. 
+Missing artifacts allow installation while errors relating to artifacts 
+will fail the run. `--upgrade-from`/`--upgrade-to` inputs take precedence over 
+declared version selectors.
+
+#### Artifact bucket layout
+
+Published artifacts have this layout:
+
+```text
+index.json
+<branch>/index.json
+<branch>/<build>/<artifact-name>/<configuration-hash>/index.json
+<branch>/<build>/<artifact-name>/<configuration-hash>/metadata.json
+<branch>/<build>/<artifact-name>/<configuration-hash>/disk.qcow2
+<branch>/<build>/<artifact-name>/<configuration-hash>/firmware.bin
+<branch>/<build>/<artifact-name>/<configuration-hash>/SHA256SUMS
+pending/<pipeline>/<job>/<bundle>/...
+```
+
+`<configuration-hash>` is the first 16 hexadecimal characters of a SHA256 hash
+of the artifact configuration. This keeps images with different test configurations
+and the same build number separate.
+
+The root `index.json` lists branches. Each branch has one catalog listing its
+published artifacts, with paths relative to the branch:
+
+```json
+{"artifacts": ["202612010001/install-system/ac433a7589f26d11"]}
+```
+
+This ensures that there are no S3 dependencies for simply reading artifacts.
+
+Uploads following individual test flows but gated on all test flows succeeding live
+in `pending/`. After all flows complete, artifacts in `pending/` are either promoted 
+or pruned, depending on flow success or failure.
+
+Failed promotions keep pending uploads for retry. Use
+`./qa artifacts-discard` to remove them explicitly.
+
+#### Retention policy
+
+Declare artifact retention count in a flow:
+
+```toml
+[flows.install]
+suites = ["install-system", "sanity-test"]
+variables = ["FDE_INSTALL"]
+artifact.push = ["install-system"]
+artifact.keep = 3
+```
+
+This declares how many artifacts are kept in the bucket at any one time. Old
+artifacts are pruned on each successful CI run after the latest validated artifacts
+have been published. This defaults to `3`.
+
+#### CI configuration
+
+Reading always works by default, as it doesn't manipulate S3. Publishing, pruning, 
+and pending cleanup only run when both the framework branch and the tested 
+repository's branch are protected and the project and repository match the 
+configuration. Publishing does not occur for local runs, merge request 
+pipelines, forks, and downstream consumers.
+
+| Variable | Meaning |
+|---|---|
+| `CI_COMMIT_REF_PROTECTED` | GitLab's protected status for the framework branch. Must be `true`. |
+| `TEST_REF_PROTECTED` | Forwarded from the tested repository's `CI_COMMIT_REF_PROTECTED` by its trigger job. Must also be `true` |
+| `TEST_PIPELINE_SOURCE` | Forwarded from the tested repository's `CI_PIPELINE_SOURCE`. Merge request pipelines cannot publish. |
+| `ARTIFACT_PUBLISH_PROJECT` | GitLab project path of the authorized framework instance. |
+| `ARTIFACT_PUBLISH_REPOSITORY` | Authorized `TEST_REPOSITORY` URL. |
+| `ARTIFACT_BRANCH` | Source project's branch, defaults to `master`.|
+| `ARTIFACT_READ_URL` | Public artifact base URL, defaults to `https://s3.kde.org/kde-linux-qa`. |
+| `ARTIFACT_UPLOAD_URL` | Artifact s3 write destination, defaults to `s3+https://s3.kde.org/kde-linux-qa`. Must be the same tree as the read URL. |
+| `ARTIFACT_TOKEN_URL` | OIDC credential-exchange endpoint, required for S3 credential writes. |
+
+Promote artifacts with `./qa artifacts-promote`, which also applies retention.
+Discard pending uploads with `./qa artifacts-discard`.
 
 ### Running tests locally
 
@@ -151,6 +298,25 @@ Spins up a local OpenQA webui and worker together.
    # For an encrypted install, add:
    #   --var FDE_INSTALL=1 --flavor-suffix=-encrypted
    ```
+   The mock uses `/artifacts/bucket` on a persistent volume, with uploads staged
+   under `pending/mock/<job>/<bundle>/`.
+   Artifact behaviour otherwise behaves the same as in CI:
+   ```bash
+   ./qa artifacts-promote  # Run this after the whole batch passes.
+   ./qa artifacts-discard  # Run this on failure instead.
+   ```
+   Only promoted artifacts can be pulled by later runs. No tokens or S3 access
+   are needed. `down -v` also removes this local "bucket".
+
+   If accessing a bucket fails, wait for any running flows to finish, then delete 
+   the mock bucket from inside the container.
+   This deletes all saved VM artifacts in the mock bucket.
+
+   ```bash
+   rm -rf -- /artifacts/bucket
+   ```
+   The next successful flow that captures an artifact recreates the bucket.
+
    To test an upgrade from a local ISO to a local build, pass the base ISO and
    the mounted `mkosi.output` directory:
    ```bash
@@ -229,13 +395,13 @@ PYTHONPATH=. TEST_WITH_CLEAN_HOME=0 TEST_WITH_VIDEO_RECORDER=0 \
 
 ### Integration with GitLab CI
 
-The pipeline has three stages: `validate`, `test`, and `test-upgrade`.
+The pipeline has three stages: `validate`, `test`, and `promote`.
 
 | Stage | What it does |
 |---|---|
 | validate | runs [REUSE](https://reuse.software/) license compliance linting. This is skipped when the pipeline is triggered from another project. |
-| test | runs plain and FDE install + sanity-test flows as a parallel matrix against the hosted openQA server. |
-| test-upgrade | runs plain and FDE upgrade flows as a parallel matrix against the hosted openQA server. |
+| test | runs plain and FDE install, upgrade, and rolling-upgrade flows as a parallel matrix against the hosted openQA server. |
+| promote | publishes and prunes artifacts on test success, discards them otherwise. This only runs when publishing artifacts is available. |
 
 The test jobs use the upstream `openqa_worker` container image.
 
@@ -283,6 +449,9 @@ trigger-openqa:
   variables:
     TEST_REPOSITORY: ${CI_PROJECT_URL}.git
     TEST_REVISION: $CI_COMMIT_SHA
+    TEST_REF_PROTECTED: $CI_COMMIT_REF_PROTECTED
+    TEST_PIPELINE_SOURCE: $CI_PIPELINE_SOURCE
+    ARTIFACT_BRANCH: $CI_COMMIT_REF_NAME
 ```
 
 #### Running manually on a merge request

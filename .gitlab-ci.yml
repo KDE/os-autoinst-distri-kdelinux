@@ -9,9 +9,18 @@ include:
 stages:
   - validate
   - test
-  - test-upgrade
+  - promote
 
-# Don't run linting when triggered from kde-linux CI
+variables:
+  TEST_REPOSITORY: https://invent.kde.org/kde-linux/kde-linux.git
+  TEST_REVISION: master
+  ARTIFACT_READ_URL: https://s3.kde.org/kde-linux-qa
+  ARTIFACT_UPLOAD_URL: s3+https://s3.kde.org/kde-linux-qa
+  ARTIFACT_TOKEN_URL: https://tokens.kde.org/minio/gitlab
+  ARTIFACT_BRANCH: master
+  ARTIFACT_PUBLISH_REPOSITORY: https://invent.kde.org/kde-linux/kde-linux.git
+  ARTIFACT_PUBLISH_PROJECT: kde-linux/os-autoinst-distri-kdelinux
+
 reuse:
   rules:
     - if: $CI_PIPELINE_SOURCE == "pipeline"
@@ -27,15 +36,17 @@ reuse:
     - amd64
   variables:
     OPENQA_HOST_ADDR: openqa.kde.org
+    VARIANT: testing
     WORKER_FLOW: install
     WORKER_ARGS: ""
-    TEST_REPOSITORY: https://invent.kde.org/kde-linux/kde-linux.git
-    TEST_REVISION: master
   rules:
     - if: $CI_MERGE_REQUEST_IID
       when: manual
     - when: always
   allow_failure: false
+  id_tokens:
+    MINIO_OIDC:
+      aud: https://tokens.kde.org
   before_script:
     - git init test-project
     - git -C test-project remote add origin "$TEST_REPOSITORY"
@@ -57,12 +68,49 @@ reuse:
       junit:
         - gitlab-artifacts/*-results.xml
     paths:
-      - gitlab-artifacts/
+      - gitlab-artifacts/worker.log
+      - gitlab-artifacts/*-results.xml
 
 test:
   extends: .test-base
   stage: test
   parallel:
     matrix:
-      - WORKER_FLOW: [install, upgrade]
+      - WORKER_FLOW: [install, upgrade, rolling-upgrade]
         ENCRYPTION: [plain, encrypted]
+
+.artifact-job:
+  stage: promote
+  image: s3.kde.org/ci-vm-images/suse-openqa-worker
+  tags:
+    - VM
+    - amd64
+  dependencies: []
+  id_tokens:
+    MINIO_OIDC:
+      aud: https://tokens.kde.org
+  resource_group: artifact
+  rules:
+    - if: >-
+        $CI_PROJECT_PATH != $ARTIFACT_PUBLISH_PROJECT ||
+        $TEST_REPOSITORY != $ARTIFACT_PUBLISH_REPOSITORY ||
+        $CI_PIPELINE_SOURCE == "merge_request_event" ||
+        $TEST_PIPELINE_SOURCE == "merge_request_event" ||
+        $CI_MERGE_REQUEST_IID
+      when: never
+    - if: >-
+        $CI_COMMIT_REF_PROTECTED == "true" &&
+        $TEST_REF_PROTECTED == "true"
+    - when: never
+
+promote-artifacts:
+  extends: .artifact-job
+  script:
+    # This also prunes old artifacts per artifact.keep retention policy.
+    - ./setup.sh ./qa artifacts-promote
+
+discard-artifacts:
+  extends: .artifact-job
+  when: on_failure
+  script:
+    - ./setup.sh ./qa artifacts-discard

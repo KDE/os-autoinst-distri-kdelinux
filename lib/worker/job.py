@@ -78,6 +78,8 @@ class JobConfig:
     after: int | None = None
     worker_class: str | None = None
     upgrade: bool = False
+    export_state: bool = False
+    pflash: Path = Path("ovmf-x86_64-4m-vars.bin")
 
     def __post_init__(self) -> None:
         if self.live is not None and self.upgrade:
@@ -135,9 +137,10 @@ class Job:
 
         if self.config.live is not None:
             self._stage_asset(self.config.live)
-            self._stage_asset(_PFLASH_PATH)
+            self._stage_asset(_PFLASH_PATH, self.config.pflash.name)
         else:
             self._stage_asset(self.config.hdd)
+            self._stage_asset(self.config.pflash)
 
         self._stage_asset(self.config.sysext)
 
@@ -145,7 +148,11 @@ class Job:
         result = self.poll_until_finished()
 
         if not isinstance(result, JobFatalFailure):
-            if self.config.live is not None or self.config.upgrade:
+            if (
+                self.config.live is not None
+                or self.config.upgrade
+                or self.config.export_state
+            ):
                 self._produce_installed_hdd()
                 self._produce_pflash_vars()
 
@@ -304,7 +311,7 @@ class Job:
                 "/usr/share/qemu/ovmf-x86_64-4m-code.bin"
             ),
             "UEFI_PFLASH_VARS": (
-                _PFLASH_PATH.name
+                config.pflash.name
             ),
             "QEMUCPUS": "4",
             "QEMURAM": "4096",
@@ -364,8 +371,13 @@ class Job:
 
         return settings
 
-    def _stage_asset(self, path: Path) -> None:
+    def _stage_asset(self, path: Path, name: str | None = None) -> None:
+        destination = _OPENQA_SHARE_PATH / (name or path.name)
+
         if not path.is_file():
+            if not destination.is_file():
+                raise InvalidJobError(f"Worker asset does not exist: {path}")
+
             logger.debug(
                 "%s is already in the worker share, skipping staging",
                 path.name,
@@ -373,7 +385,9 @@ class Job:
             return
 
         _OPENQA_SHARE_PATH.mkdir(parents=True, exist_ok=True)
-        shutil.copy(path, _OPENQA_SHARE_PATH / path.name)
+
+        if path.resolve() != destination.resolve():
+            shutil.copy(path, destination)
 
         logger.debug("Staged %s into the worker share", path.name)
 
@@ -392,17 +406,19 @@ class Job:
         _OPENQA_SHARE_PATH.mkdir(parents=True, exist_ok=True)
 
         logger.debug(
-            "Flattening installed disk %s into %s",
+            "Exporting installed disk %s into %s",
             pool_disk,
             destination,
         )
 
         if pool_disk.name == "hd0-overlay0":
+            # Merge changes into the flow's private working disk.
             subprocess.run(
-                ["qemu-img", "commit", pool_disk],
+                ["qemu-img", "commit", "-q", pool_disk],
                 check=True,
             )
         else:
+            # Export a newly installed disk without references to worker files.
             subprocess.run(
                 [
                     "qemu-img",
@@ -416,7 +432,7 @@ class Job:
             )
 
     def _produce_pflash_vars(self) -> None:
-        pflash_factory = _OPENQA_SHARE_PATH / _PFLASH_PATH.name
+        pflash_factory = _OPENQA_SHARE_PATH / self.config.pflash.name
 
         logger.debug(
             "Updating %s for the next job",
