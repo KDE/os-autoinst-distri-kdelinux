@@ -19,6 +19,9 @@ services:
       - OPENQA_HOST_ADDR=localhost
       - OPENQA_SCHEME=http
       - MOCK_MODE=1
+      - ARTIFACT_READ_URL=file:///artifacts/bucket
+      - ARTIFACT_UPLOAD_URL=file:///artifacts/bucket
+      - CI_PIPELINE_ID=mock
       - VARIANT=testing
       - TEST_PROJECT_OPENQA_DIR=${TEST_PROJECT_OPENQA_DIR:-openqa}
       - TEST_PROJECT_OUTPUT_DIR=${TEST_PROJECT_OUTPUT_DIR:-mkosi.output}
@@ -30,6 +33,7 @@ services:
       - ..:/casedir
       # Project checkout containing openqa/ and mkosi.output/ directories.
       - ${TEST_PROJECT_SOURCE:-../../kde-linux}:/test-project
+      - openqa-artifacts:/artifacts
     entrypoint:
       - /bin/sh
       - -c
@@ -41,3 +45,4 @@ services:
 
 volumes:
   openqa-pgsql:
+  openqa-artifacts:

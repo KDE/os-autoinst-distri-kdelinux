@@ -4,8 +4,11 @@
 import os
 import re
 import subprocess
-from contextlib import nullcontext
+import tempfile
+import uuid
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -15,19 +18,28 @@ from openqa_client.client import OpenQA_Client
 import lib.worker.job
 import lib.worker.sysext
 from lib.common.log import get_logger
+from lib.worker import artifact_bundle
+from lib.worker.artifact_download import find_artifact, restore_artifact
+from lib.worker.artifact_publish import (
+    discard_pending,
+    publishing_enabled,
+    stage_bundle,
+)
 from lib.worker.download_image import (
+    DownloadError,
     channel_url,
     download_file,
-    download_latest,
-    download_previous,
+    download_specific,
+    latest_iso_version,
 )
+from lib.worker.image_storage import reader, writer
 from lib.worker.local_update import (
     LocalUpdateError,
     inspect_build_output,
     serve_local_update,
 )
 from lib.worker.test_layout import staged_casedir
-from lib.worker.test_manifest import Flow, Manifest, SuiteAction
+from lib.worker.test_manifest import Flow, Manifest, SuiteAction, VersionSelector
 
 logger = get_logger(__name__)
 
@@ -61,8 +73,12 @@ class JobFlow:
         self.repo_root = repo_root
         self.parent: int | None = None
         self.tests_failed = False
+        self.job_ids: list[int] = []
 
-    def run_job(self, config: lib.worker.job.JobConfig) -> None:
+    def run_job(self, config: lib.worker.job.JobConfig) -> bool:
+        """
+        Run an openQA job, returning `True` on success.
+        """
         config = replace(
             config,
             group=self.group,
@@ -84,6 +100,7 @@ class JobFlow:
             current_job = lib.worker.job.Job(self.client, config)
             result = current_job.run()
             self.parent = current_job.job_id
+            self.job_ids.append(current_job.job_id)
 
         match result:
             case lib.worker.job.JobSuccess():
@@ -93,27 +110,31 @@ class JobFlow:
             case lib.worker.job.JobFatalFailure(reason=reason):
                 raise JobFlowError(reason)
 
+        return isinstance(result, lib.worker.job.JobSuccess)
+
 
 def _find_local_iso(
-    image_dir: Path,
+    *directories: Path,
     older_than: str | None = None,
 ) -> Path | None:
-    images: dict[str, Path] = {}
+    """Get the newest eligible ISO from a local directory."""
 
-    for directory in (Path.cwd(), image_dir):
+    for directory in directories:
+        images: dict[str, Path] = {}
+
         for image in directory.glob("*.iso"):
             match = _ISO_VERSION_PATTERN.fullmatch(image.name)
-            if match is None:
+            if match is None or not image.is_file():
                 continue
 
             version = match.group(1)
             if older_than is None or version < older_than:
                 images[version] = image
 
-    if not images:
-        return None
+        if images:
+            return images[max(images)]
 
-    return images[max(images)]
+    return None
 
 
 def _download_image_url(image_url: str) -> Path:
@@ -191,32 +212,35 @@ def _resolve_build_under_test(
     image_dir: Path,
     upgrade: bool,
 ) -> BuildUnderTest:
+    """Identify and resolve the target build without downloading anything yet."""
     image_url = os.environ.get("IMAGE_URL")
 
+    if not upgrade:
+        image = _find_local_iso(image_dir, Path.cwd())
+
+        if image is not None:
+            return _build_from_image(image.name, image)
+
+    if image_url:
+        image_name = Path(urlsplit(image_url).path).name
+
+        if not image_name:
+            raise JobFlowError(f"Invalid image URL: {image_url}")
+
+        logger.info("Using %s as the build under test", image_name)
+        return _build_from_image(image_name, None)
+
     if upgrade:
-        if image_url:
-            image_name = Path(urlsplit(image_url).path).name
-            logger.info("Using %s as the upgrade target", image_name)
-            return _build_from_image(image_name, None)
-
         version = _latest_public_version()
-        logger.info("Using latest public build %s as the upgrade target", version)
-        return BuildUnderTest(
-            image=None,
-            output=f"kde-linux_{version}",
-            build=version,
-        )
+    else:
+        version = latest_iso_version()
 
-    image = _find_local_iso(image_dir)
-
-    if image is None:
-        if image_url:
-            image = _download_image_url(image_url)
-        else:
-            logger.info("No .iso image found, downloading latest")
-            image = Path(download_latest()).resolve()
-
-    return _build_from_image(image.name, image)
+    logger.info("Using latest public build %s as the build under test", version)
+    return BuildUnderTest(
+        image=None,
+        output=f"kde-linux_{version}",
+        build=version,
+    )
 
 
 def _resolve_install_image(
@@ -224,14 +248,19 @@ def _resolve_install_image(
     build: BuildUnderTest,
     upgrade: bool,
     upgrade_from: Path | None = None,
+    selector: VersionSelector | str | None = None,
 ) -> Path:
     if not upgrade:
-        if build.image is None:
-            raise JobFlowError(
-                "Non-upgrade flow has no installation image"
-            )
+        if build.image is not None:
+            return build.image
 
-        return build.image
+        # Only runs if the installation suite wasn't replaced by an artifact.
+        image_url = os.environ.get("IMAGE_URL")
+
+        if image_url:
+            return _download_image_url(image_url)
+
+        return Path(download_specific(build.build)).resolve()
 
     if upgrade_from is not None:
         image = upgrade_from.expanduser()
@@ -245,31 +274,38 @@ def _resolve_install_image(
         )
         return _validate_upgrade_base(image, build)
 
-    # The upgrade flow installs an older base, then upgrades it to the build
-    # under test. Staged builds should start from the latest published image;
-    # published builds should start from the previous one.
-    if os.environ.get("STAGING_CHANNEL_URL"):
-        # The build under test is an unpublished staged image, so install the
-        # latest published image.
-        logger.info(
-            "Downloading latest published image as the upgrade base"
-        )
-        image = Path(download_latest()).resolve()
-        return _validate_upgrade_base(image, build)
+    local_dirs: tuple[Path, ...] = (image_dir,)
+    if selector is None:
+        # A staged target is newer than the public channel.
+        local_dirs = (image_dir, Path.cwd())
+        selector = VersionSelector.PREVIOUS
+        if os.environ.get("STAGING_CHANNEL_URL"):
+            selector = VersionSelector.LATEST
 
-    # The build under test is a published image, so use the newest local image
-    # that is still older than the target when one is available.
-    local_image = _find_local_iso(image_dir, older_than=build.build)
-    if local_image is not None:
-        logger.info(
-            "Using existing older image %s as the upgrade base",
-            local_image.name,
-        )
-        return _validate_upgrade_base(local_image, build)
+    if selector == VersionSelector.PREVIOUS:
+        local_image = _find_local_iso(*local_dirs, older_than=build.build)
+        if local_image is not None:
+            logger.info("Using local ISO %s as the upgrade base", local_image.name)
+            return local_image.resolve()
 
-    logger.info("Downloading previous image for upgrade test")
-    image = Path(download_previous(build.build)).resolve()
-    return _validate_upgrade_base(image, build)
+        version = latest_iso_version(older_than=build.build)
+    elif selector == VersionSelector.LATEST:
+        version = latest_iso_version()
+    else:
+        version = selector
+
+    if version >= build.build:
+        raise JobFlowError(
+            f"Upgrade base {version} is not older than target {build.build}"
+        )
+
+    for directory in (image_dir, Path.cwd()):
+        image = directory / f"kde-linux_{version}.iso"
+        if image.is_file():
+            logger.info("Using local ISO %s as the upgrade base", image.name)
+            return image.resolve()
+
+    return Path(download_specific(version)).resolve()
 
 
 def _stage_mock_tests(casedir: Path, manifest: Manifest) -> None:
@@ -431,7 +467,7 @@ def run_jobs(
                 worker_class=worker_class,
                 upgrade_from=upgrade_from,
             )
-    except LocalUpdateError as error:
+    except (LocalUpdateError, DownloadError) as error:
         raise JobFlowError(str(error)) from error
 
 
@@ -449,14 +485,36 @@ def _run_resolved_jobs(
     worker_class: str | None,
     upgrade_from: Path | None,
 ) -> None:
-    install_image = _resolve_install_image(
-        image_dir,
-        build,
-        upgrade,
-        upgrade_from,
-    )
-    disk = Path(f"{build.output}.qcow2")
+    policy = flow.artifact
+    branch = os.environ.get("ARTIFACT_BRANCH", "master")
+    variant = os.environ.get("VARIANT", "testing")
 
+    source = reader(
+        os.environ.get(
+            "ARTIFACT_READ_URL",
+            "https://s3.kde.org/kde-linux-qa",
+        )
+    )
+
+    can_push = publishing_enabled()
+
+    # Remember these shared arguments so we're not repeating them every time.
+    identity_for = partial(
+        artifact_bundle.Identity,
+        project=manifest.distri,
+        branch=branch,
+        variant=variant,
+        architecture="x86_64",
+        variables={
+            variable: variables.get(variable)
+            for variable in sorted(flow.variables)
+        },
+    )
+
+    # Use the CI's own job ID when available.
+    work_id = os.environ.get("CI_JOB_ID") or uuid.uuid4().hex
+    disk = lib.worker.job._OPENQA_SHARE_PATH / f"{build.output}-{work_id}.qcow2"
+    firmware = lib.worker.job._OPENQA_SHARE_PATH / f"firmware-{work_id}.bin"
     live_flavor, installed_flavor = _flavors(upgrade, flavor_suffix)
 
     runner = JobFlow(
@@ -470,41 +528,193 @@ def _run_resolved_jobs(
         repo_root=repo_root,
     )
 
-    # Chain each job onto the previous one, so we get a nice dependency graph.
-    # A successful job continues normally, while a non-fatal test failure is
-    # recorded and the remaining jobs continue. Everything else is a fatal
-    # failure, so fail fast.
-    for suite in flow.suites:
-        live: Path | None = None
-        job_upgrade = False
-        flavor = installed_flavor
+    # Read the base build number from an ISO provided or resolve it below.
+    base_version = None
+    if upgrade_from is not None:
+        base_version = _version_from_image(upgrade_from)
 
-        match suite.action:
-            case SuiteAction.INSTALL:
-                live = install_image
-                flavor = live_flavor
-            case SuiteAction.UPGRADE:
-                job_upgrade = True
-            case SuiteAction.TEST:
-                pass
+    # A matching artifact replaces the first suite.
+    published = None
+    selector = None
 
-        runner.run_job(
-            lib.worker.job.JobConfig(
-                name=suite.name,
-                live=live,
-                upgrade=job_upgrade,
-                flavor=flavor,
-                hdd=disk,
-                sysext=sysext_image,
-                build=build.build,
-                variant=os.environ.get("VARIANT"),
-                casedir=manifest.test_root,
-                distri=manifest.distri,
-                variables=variables,
+    pull = policy.pull
+    if pull is not None and base_version is None:
+        assert policy.version is not None
+        selector = policy.version
+        if not upgrade and selector == VersionSelector.LATEST:
+            selector = build.build
+
+        identity = identity_for(
+            suite=pull.suite,
+            build=build.build,
+            name=pull.name,
+        )
+        published = find_artifact(source, identity, selector, build.build)
+
+        if published is not None:
+            base_version = published.build
+
+            if upgrade and base_version >= build.build:
+                raise JobFlowError(
+                    "Installation base must be older than the upgrade target"
+                )
+
+            if not upgrade and base_version != build.build:
+                raise JobFlowError(
+                    "Installation flow artifact version must match the build under test"
+                )
+
+    # List of pending artifacts captured after suite completion.
+    pending = []
+    state_build = base_version or build.build
+
+    # Run the test flow and its individual suites, capturing artifacts when
+    # necessary.
+    with (
+        tempfile.TemporaryDirectory(prefix="openqa-artifacts-") as temporary,
+        ExitStack() as cleanup,
+    ):
+        # Remove this flow's private working files on success or failure.
+        cleanup.callback(disk.unlink, missing_ok=True)
+        cleanup.callback(firmware.unlink, missing_ok=True)
+
+        for position, suite in enumerate(flow.suites):
+            # A pulled artifact replaces only the first suite occurrence.
+            if published is not None and position == 0:
+                restore_artifact(source, published, disk, firmware)
+                logger.info(
+                    "Restored %s, skipping suite %s",
+                    published.key,
+                    suite.name,
+                )
+                if upgrade:
+                    logger.info("Upgrade path  [%s] ──▶ [%s]", published.build, build.build)
+                continue
+
+            live = None
+            job_upgrade = suite.action is SuiteAction.UPGRADE
+
+            # Resolve an ISO or a stored build to upgrade from.
+            if suite.action is SuiteAction.INSTALL:
+                live = _resolve_install_image(
+                    image_dir,
+                    build,
+                    upgrade,
+                    upgrade_from,
+                    base_version or selector,
+                )
+                if not upgrade:
+                    build = replace(build, image=live)
+
+                state_build = _version_from_image(live) if upgrade else build.build
+                base_version = state_build
+                if upgrade:
+                    logger.info("Upgrade path  [%s] ──▶ [%s]", base_version, build.build)
+            elif job_upgrade:
+                state_build = build.build
+            elif not disk.is_file():
+                raise JobFlowError(
+                    f"Suite {suite.name!r} has no installed system to boot"
+                )
+
+            # Note down which suites we want to capture as artifacts.
+            pushes = [
+                reference for reference in policy.push
+                if can_push and reference.suite == suite.name
+            ]
+
+            # Run the individual test suite.
+            success = runner.run_job(
+                lib.worker.job.JobConfig(
+                    name=suite.name,
+                    live=live,
+                    upgrade=job_upgrade,
+                    flavor=live_flavor if live else installed_flavor,
+                    hdd=disk,
+                    pflash=firmware,
+                    sysext=sysext_image,
+                    build=build.build,
+                    variant=variant,
+                    casedir=manifest.test_root,
+                    distri=manifest.distri,
+                    variables=variables,
+                    export_state=bool(pushes),
+                )
             )
-        )
 
-    if runner.tests_failed:
-        raise JobFlowError(
-            "one or more jobs had failing tests"
-        )
+            # Capture this suite's output before later suites change the VM.
+            # These are not uploaded until flow success.
+            if success and not runner.tests_failed:
+                for reference in pushes:
+                    identity = identity_for(
+                        suite=suite.name,
+                        build=state_build,
+                        name=reference.name,
+                    )
+
+                    artifact = Path(temporary) / f"{position}-{identity.artifact_name}"
+                    artifact_bundle.capture_bundle(disk, firmware, artifact)
+                    pending.append((artifact, identity))
+
+                    logger.info(
+                        "Captured artifact %s from %s (build %s)",
+                        identity.artifact_name,
+                        suite.name,
+                        identity.build,
+                    )
+
+        if runner.tests_failed:
+            raise JobFlowError(
+                "one or more jobs had failing tests"
+            )
+
+        if pending:
+            # The flow passed, so upload artifacts to the pending directory.
+            provenance = {
+                "flow": flow.name,
+                "jobs": runner.job_ids,
+                "repository": os.environ.get("TEST_REPOSITORY"),
+                "revision": os.environ.get("TEST_REVISION"),
+                "runner_revision": subprocess.check_output(
+                    [
+                        "git",
+                        "rev-parse",
+                        "HEAD",
+                    ],
+                    cwd=repo_root,
+                    text=True,
+                ).strip(),
+                "pipeline_url": os.environ.get("CI_PIPELINE_URL"),
+                "base_build": base_version,
+            }
+
+            store = writer(os.environ["ARTIFACT_UPLOAD_URL"])
+            pipeline = os.environ["CI_PIPELINE_ID"]
+
+            try:
+                for artifact, identity in pending:
+                    artifact_bundle.seal_bundle(
+                        artifact,
+                        identity,
+                        provenance=provenance,
+                        keep=policy.keep,
+                    )
+
+                    stage_bundle(
+                        store,
+                        artifact,
+                        pipeline=pipeline,
+                        job=work_id,
+                    )
+
+                    logger.info(
+                        "Staged artifact %s for promotion after all QA passes",
+                        identity.key,
+                    )
+            except Exception:
+                discard_pending(
+                    store,
+                    pipeline=pipeline,
+                    job=work_id,
+                )
+                raise

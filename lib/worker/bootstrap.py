@@ -88,6 +88,7 @@ def start_worker() -> subprocess.Popen[bytes]:
     runner_env.pop("VIRTUAL_ENV", None)
     runner_env.pop("VIRTUAL_ENV_PROMPT", None)
     runner_env.pop("PYTHONHOME", None)
+    runner_env.pop("MINIO_OIDC", None)
 
     path_parts = runner_env.get("PATH", "").split(os.pathsep)
     path_parts.remove(str(Path(sys.executable).parent))

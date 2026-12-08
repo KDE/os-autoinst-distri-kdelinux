@@ -11,6 +11,12 @@ from openqa_client.client import OpenQA_Client
 
 from lib.common.log import get_logger
 from lib.worker import bootstrap, job, job_flow, sysext
+from lib.worker.artifact_publish import (
+    discard_pending,
+    promote,
+    publishing_enabled,
+)
+from lib.worker.image_storage import ArtifactError, writer
 from lib.worker.job_flow import JobFlowError
 from lib.worker.test_layout import staged_casedir
 from lib.worker.test_manifest import Flow, Manifest
@@ -24,6 +30,9 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     commands.add_parser("clean-pool")
+
+    for command in ("artifacts-promote", "artifacts-discard"):
+        commands.add_parser(command)
 
     command_parser = commands.add_parser("build-sysext")
     _add_project_dir(command_parser)
@@ -205,6 +214,25 @@ def main() -> None:
         job.clean_pool()
         return
 
+    if args.command in {"artifacts-promote", "artifacts-discard"}:
+        if not publishing_enabled():
+            raise ArtifactError(
+                "Artifact publication requires protected framework and source branches "
+                "and an authorized project/repository"
+            )
+
+        store = writer(os.environ["ARTIFACT_UPLOAD_URL"])
+        pipeline = os.environ["CI_PIPELINE_ID"]
+
+        if args.command == "artifacts-discard":
+            discard_pending(store, pipeline=pipeline)
+            log.success("Discarded pending artifacts for pipeline %s", pipeline)
+        else:
+            count = promote(store, pipeline=pipeline)
+            log.success("Promoted %d artifacts", count)
+
+        return
+
     # Load and parse the manifest once, here, and dependency-inject throughout.
     project_dir = args.project_dir.expanduser().resolve()
     test_root = project_dir / Path(
@@ -296,6 +324,6 @@ if __name__ == "__main__":
     except OSError as error:
         log.critical("Worker filesystem operation failed: %s", error)
         raise SystemExit(1)
-    except (JobFlowError, job.InvalidJobError) as error:
+    except (JobFlowError, job.InvalidJobError, ArtifactError) as error:
         log.critical("Job flow failed: %s", error)
         raise SystemExit(1)

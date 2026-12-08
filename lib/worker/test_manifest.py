@@ -40,6 +40,25 @@ class Test:
 
 
 @dataclass(frozen=True)
+class ArtifactReference:
+    suite: str
+    name: str | None = None
+
+
+class VersionSelector(StrEnum):
+    LATEST = "latest"
+    PREVIOUS = "previous"
+
+
+@dataclass(frozen=True)
+class ArtifactPolicy:
+    push: tuple[ArtifactReference, ...] = ()
+    pull: ArtifactReference | None = None
+    version: VersionSelector | str | None = None
+    keep: int = 3
+
+
+@dataclass(frozen=True)
 class Suite:
     name: str
     action: SuiteAction
@@ -62,11 +81,13 @@ class Flow:
     name: str
     suites: list[Suite]
     variables: list[str]
+    artifact: ArtifactPolicy = ArtifactPolicy()
 
 
 @dataclass(frozen=True)
 class Manifest:
     """Representation of a tests.toml file and its declared test suites."""
+
     # All TOML-specific parsing and implementation should live in this class.
 
     test_root: Path
@@ -117,11 +138,7 @@ class Manifest:
                 raise TypeError("Flow names must be strings")
             if not isinstance(settings, dict):
                 raise TypeError(f"Flow {flow_name!r} must be a table")
-            flows[flow_name] = _load_flow(
-                flow_name,
-                settings,
-                suites
-            )
+            flows[flow_name] = _load_flow(flow_name, settings, suites)
 
         return cls(
             test_root=test_root,
@@ -152,11 +169,7 @@ class Manifest:
         return tuple(test for suite in self.suites.values() for test in suite.tests)
 
 
-def _validate_string(
-    data: dict[str, object],
-    key: str,
-    prefix: str
-) -> str:
+def _validate_string(data: dict[str, object], key: str, prefix: str) -> str:
     """
     Return a field from a parsed manifest after validating.
     """
@@ -167,6 +180,116 @@ def _validate_string(
     if not value:
         raise ValueError(f"{prefix} requires non-empty {key!r}")
     return value
+
+
+def _load_artifact_reference(
+    entry: object,
+    *,
+    suite_key: str,
+    context: str,
+) -> ArtifactReference:
+    if isinstance(entry, str):
+        return ArtifactReference(entry)
+
+    if not isinstance(entry, dict) or set(entry) != {"name", suite_key}:
+        raise ValueError(
+            f"{context} must be a suite name or a table with name and {suite_key}"
+        )
+
+    name = entry["name"]
+    if not isinstance(name, str) or not re.fullmatch(r"[\w-]+", name):
+        raise ValueError(
+            f"{context} name must only include letters, digits, underscores, or hyphens"
+        )
+
+    suite = entry[suite_key]
+    if not isinstance(suite, str):
+        raise TypeError(f"{context} {suite_key} must be a suite name")
+
+    return ArtifactReference(suite, name)
+
+
+def _load_artifact_policy(
+    name: str,
+    settings: dict,
+) -> ArtifactPolicy:
+    """
+    Parse a validated artifact table into an ArtifactPolicy object.
+    """
+    raw = settings.get("artifact", {})
+
+    if not isinstance(raw, dict):
+        raise TypeError(f"Flow {name!r} artifact must be a table")
+
+    # Filter out unknown/invalid options.
+    unknown = set(raw) - {"push", "pull", "version", "keep"}
+    if unknown:
+        raise ValueError(
+            f"Flow {name!r} unknown artifact settings: {sorted(unknown)}"
+        )
+
+    push_entries = raw.get("push", [])
+    if not isinstance(push_entries, list):
+        raise TypeError(f"Flow {name!r} artifact.push must be an array")
+
+    push = tuple(
+        _load_artifact_reference(
+            entry,
+            suite_key="after",
+            context=f"Flow {name!r} artifact.push entry",
+        )
+        for entry in push_entries
+    )
+    if any(reference.suite not in settings["suites"] for reference in push):
+        raise ValueError(f"Flow {name!r} artifact.push must reference its suites")
+
+    push_names = {reference.name or reference.suite for reference in push}
+    if len(push_names) != len(push):
+        raise ValueError(f"Flow {name!r} duplicate artifact.push name")
+
+    pull = None
+    if "pull" in raw:
+        pull = _load_artifact_reference(
+            raw["pull"],
+            suite_key="replaces",
+            context=f"Flow {name!r} artifact.pull",
+        )
+
+        # The restored state may only replace the first suite.
+        if [pull.suite] != settings["suites"][:1]:
+            raise ValueError(f"Flow {name!r} may only pull its first suite")
+
+    # Named selectors become enum members; exact build numbers stay strings.
+    version = raw.get("version")
+
+    if isinstance(version, str) and version in VersionSelector:
+        version = VersionSelector(version)
+    elif version is not None and (
+        not isinstance(version, str) or not re.fullmatch(r"[0-9]{12}", version)
+    ):
+        raise ValueError(
+            f"Flow {name!r} artifact.version must be latest, previous "
+            "or a quoted build number"
+        )
+
+    if pull is not None and version is None:
+        version = VersionSelector.LATEST
+
+    # Validate retention policy.
+    keep = raw.get("keep", 3)
+
+    if type(keep) is not int or keep < 1:
+        raise ValueError(f"Flow {name!r} artifact.keep must be a positive integer")
+
+    if "keep" in raw and not push:
+        raise ValueError(f"Flow {name!r} artifact.keep requires artifact.push")
+
+    return ArtifactPolicy(
+        push=push,
+        pull=pull,
+        version=version,
+        keep=keep,
+    )
 
 
 def _load_flow(
@@ -201,7 +324,16 @@ def _load_flow(
 
         resolved_suites.append(suites[suite_name])
 
-    return Flow(name=name, suites=resolved_suites, variables=variables)
+    if any(not re.fullmatch(r"[\w-]+", s) for s in raw_suites):
+        raise ValueError(f"Flow {name!r} suite names must only include letters"
+                         f", digits, underscores, or hyphens")
+
+    return Flow(
+        name=name,
+        suites=resolved_suites,
+        variables=variables,
+        artifact=_load_artifact_policy(name, settings),
+    )
 
 
 def _load_suite(
@@ -265,7 +397,9 @@ def _load_test(source_dir: Path, raw_settings: object) -> Test:
     if test.user not in {None, "root", "live", "installed", "plasma_setup"}:
         raise ValueError(f"Unknown test user {test.user!r}")
     if test.instance is not None:
-        if not isinstance(test.instance, str) or not re.fullmatch(r"[\w-]+", test.instance):
+        if not isinstance(test.instance, str) or not re.fullmatch(
+            r"[\w-]+", test.instance
+        ):
             raise ValueError(f"Invalid test instance {test.instance!r}")
         if test.kind is TestKind.OPENQA:
             raise ValueError("Named instances are only supported for SUT tests")

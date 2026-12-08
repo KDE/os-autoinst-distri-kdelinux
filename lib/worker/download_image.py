@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: 2025 Anicaa (Kangwei Zhu) <anicaazhu@gmail.com>
 # SPDX-FileCopyrightText: 2026 Thomas Duckworth <tduck@filotimoproject.org>
 
-import requests
 import os
-from urllib import parse
-from dataclasses import dataclass
 import re
+from urllib import parse
+
+import requests
+
 from lib.common.log import get_logger
 
 _ISO_PATTERN = re.compile(r"kde-linux_(\d{12})\.iso$")
@@ -16,12 +17,6 @@ log = get_logger(__name__)
 
 class DownloadError(Exception):
     """Raised when an error occurs while attempting to download .iso files."""
-
-
-@dataclass(frozen=True)
-class Image:
-    version: str
-    filename: str
 
 
 def channel_url() -> str:
@@ -42,7 +37,8 @@ def download_file(download_url: str, filename: str) -> None:
     log.info(f"Downloaded file: {filename}")
 
 
-def _available_images() -> list[Image]:
+def latest_iso_version(*, older_than: str | None = None) -> str:
+    """Find the newest public installer, optionally before a target build."""
     checksums_url = parse.urljoin(
         f"{channel_url().rstrip('/')}/",
         "SHA256SUMS",
@@ -50,56 +46,30 @@ def _available_images() -> list[Image]:
     resp = requests.get(checksums_url)
     resp.raise_for_status()
 
-    images: dict[str, Image] = {}
+    versions = []
     for line in resp.text.splitlines():
         match = _ISO_PATTERN.search(line.strip())
-        if match is not None:
-            filename = match.group(0)
-            version = match.group(1)
-            images.setdefault(version, Image(version, filename))
+        if match is None:
+            continue
 
-    if not images:
-        raise DownloadError(".iso files not found on the server")
+        version = match.group(1)
+        if older_than is None or version < older_than:
+            versions.append(version)
 
-    return list(images.values())
+    if not versions:
+        if older_than is not None:
+            raise DownloadError(f"No public ISO exists before build {older_than}")
+        raise DownloadError("No matching public ISO found")
 
-
-def _download_image(filename: str) -> str:
-    download_file(parse.urljoin(channel_url(), filename), filename)
-    return filename
-
-
-def download_latest() -> str:
-    latest_image = max(
-        _available_images(),
-        key=lambda image: image.version,
-    )
-    return _download_image(latest_image.filename)
+    return max(versions)
 
 
-def download_previous(build_version: str) -> str:
-    previous_images = [
-        image
-        for image in _available_images()
-        if image.version < build_version
-    ]
+def download_specific(build_version: str) -> str:
+    if not re.fullmatch(r"[0-9]{12}", build_version):
+        raise DownloadError(f"Invalid build version: {build_version!r}")
 
-    if not previous_images:
-        raise DownloadError(
-            f"No public .iso image exists before build {build_version}"
-        )
-
-    previous_image = max(
-        previous_images,
-        key=lambda image: image.version,
-    )
-    return _download_image(previous_image.filename)
-
-
-def download_specific(build_version: str) -> None:
     filename = f"kde-linux_{build_version}.iso"
     download_url = parse.urljoin(channel_url(), filename)
-    resp = requests.head(download_url)
-    if resp.status_code != 200:
-        raise DownloadError(f"Specified build not found: {build_version}")
     download_file(download_url, filename)
+
+    return filename

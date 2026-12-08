@@ -22,3 +22,4 @@ requirements.txt
 /extensions/openqa/usr/lib/sysupdate.d/*.transfer.d
 /extensions/openqa/usr/lib/systemd/
 /.openqa-local-update-*
+/gitlab-artifacts/
