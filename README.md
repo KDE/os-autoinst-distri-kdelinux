@@ -27,7 +27,9 @@ the distri name, test suites and test flows.
 Every `qa` command that works with tests accepts `--project-dir <checkout>`,
 `--var <key>=<value>` and `--flavor-suffix=<value>`.
 
-The project directory defaults to `.`. Tests come from its `openqa/` directory
+The project directory defaults to `../kde-linux` when run from this checkout,
+or the current directory elsewhere. In mock mode it defaults to `/test-project`,
+where the tested checkout is mounted. Tests come from its `openqa/` directory
 and local ISOs from `mkosi.output/` or the worker's current directory. The environment 
 variables `TEST_PROJECT_OPENQA_DIR` and `TEST_PROJECT_OUTPUT_DIR` override these paths, 
 with relative paths starting at the checkout.
@@ -128,7 +130,7 @@ To rebuild the sysext without restarting the worker, enter the worker container:
 Then run:
 
 ```
-./qa build-sysext --project-dir /test-project
+./qa build-sysext
 ```
 
 #### Full local stack (worker + webui)
@@ -145,14 +147,14 @@ Spins up a local OpenQA webui and worker together.
 4. Open a shell in the container and submit jobs:
    ```bash
    ./qa-mock enter
-   ./qa flow install --project-dir /test-project
+   ./qa flow install
    # For an encrypted install, add:
    #   --var FDE_INSTALL=1 --flavor-suffix=-encrypted
    ```
    To test an upgrade from a local ISO to a local build, pass the base ISO and
    the mounted `mkosi.output` directory:
    ```bash
-   ./qa flow upgrade --project-dir /test-project \
+   ./qa flow upgrade \
      --upgrade-from /test-project/mkosi.output/kde-linux_202608010001.iso \
      --upgrade-to /test-project/mkosi.output
    ```

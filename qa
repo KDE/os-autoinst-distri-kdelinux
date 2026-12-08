@@ -66,12 +66,20 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _add_project_dir(parser: argparse.ArgumentParser) -> None:
+    project_dir = Path.cwd()
+
+    if project_dir == repo_root:
+        project_dir = repo_root.parent / "kde-linux"
+
+    if os.environ.get("MOCK_MODE"):
+        project_dir = Path("/test-project")
+
     parser.add_argument(
         "--project-dir",
         type=Path,
-        default=Path.cwd(),
+        default=project_dir,
         metavar="DIR",
-        help="project checkout containing openqa/ and mkosi.output/, defaulting to the current directory",
+        help="project checkout containing openqa/ and mkosi.output/ (default: %(default)s)",
     )
 
 
