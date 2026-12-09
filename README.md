@@ -38,10 +38,8 @@ with relative paths starting at the checkout.
 Test and override paths are relative to `openqa/tests/`.
 Project `lib/` files can extend or override this repository's base `lib/`.
 
-Variables passed into `--var` are set as openQA test settings. For KDE Linux,
-`FDE_INSTALL=1` is set through this mechanism. `--flavor-suffix` appends a
-string to the end of the flavor value in the openQA webUI, and is used to
-differentiate encryption runs.
+`--flavor-suffix` appends a string to the end of the flavor value in the
+openQA webUI and is currently used to differentiate encryption runs.
 
 #### Test suites
 
@@ -125,6 +123,13 @@ suites = ["install-system", "upgrade-system", "sanity-test"]
 variables = ["FDE_INSTALL"]
 ```
 
+`variables` lists the openQA settings you can set for every job in a flow
+with `--var NAME=VALUE`. For example, `--var FDE_INSTALL=1` tells the
+KDE Linux install tests to use full-disk encryption.
+
+A flow's `defaults` table supplies string values for names declared in
+`variables`. Values passed via `--var` override those defaults.
+
 ### Reusable artifacts
 
 An artifact contains a standalone QCOW2 disk and its UEFI variables.
@@ -156,7 +161,8 @@ To give an artifact its own name, use a table entry explicitly declaring suite r
 ```toml
 [flows.rolling-upgrade]
 suites = ["install-system", "upgrade-system", "sanity-test"]
-variables = ["FDE_INSTALL"]
+variables = ["FDE_INSTALL", "HDDSIZEGB"]
+defaults = { "HDDSIZEGB" = "60" }
 
 artifact.pull = { name = "rolling-system", replaces = "install-system" }
 artifact.version = "previous"

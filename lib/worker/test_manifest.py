@@ -5,7 +5,7 @@
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -82,6 +82,7 @@ class Flow:
     suites: list[Suite]
     variables: list[str]
     artifact: ArtifactPolicy = ArtifactPolicy()
+    defaults: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -302,6 +303,7 @@ def _load_flow(
     """
     raw_suites = settings.get("suites")
     variables = settings.get("variables", [])  # this is optional
+    defaults = settings.get("defaults", {})
 
     if not isinstance(raw_suites, list):
         raise TypeError(f"Flow {name!r} must define a suites array")
@@ -310,6 +312,18 @@ def _load_flow(
         isinstance(variable, str) for variable in variables
     ):
         raise TypeError(f"Flow {name!r} variables must be an array of strings")
+
+    if not isinstance(defaults, dict) or not all(
+        isinstance(value, str) for value in defaults.values()
+    ):
+        raise TypeError(f"Flow {name!r} defaults must be a table of strings")
+
+    undeclared_defaults = defaults.keys() - set(variables)
+    if undeclared_defaults:
+        raise ValueError(
+            f"Flow {name!r} sets defaults for undeclared variables: "
+            + ", ".join(sorted(undeclared_defaults))
+        )
 
     # Validate suite references, explode if one doesn't exist.
     resolved_suites: list[Suite] = []
@@ -333,6 +347,7 @@ def _load_flow(
         suites=resolved_suites,
         variables=variables,
         artifact=_load_artifact_policy(name, settings),
+        defaults=defaults,
     )
 
 

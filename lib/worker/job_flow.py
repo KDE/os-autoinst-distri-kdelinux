@@ -404,6 +404,8 @@ def run_jobs(
             + ", ".join(sorted(unknown_variables))
         )
 
+    variables = flow.defaults | variables
+
     if not mock_mode and worker_class is None:
         raise JobFlowError(
             "worker_class is required outside mock mode"
