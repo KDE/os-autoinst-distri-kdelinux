@@ -14,8 +14,8 @@ MANAGER_INTERFACE_NAME = "org.freedesktop.systemd1.Manager"
 
 
 class SystemDBusInterfaceContext:
-    def __init__(self) -> None:
-        self.bus = MessageBus(bus_type=BusType.SYSTEM)
+    def __init__(self, bus_type: BusType = BusType.SYSTEM) -> None:
+        self.bus = MessageBus(bus_type=bus_type)
 
     async def __aenter__(self) -> ProxyInterface:
         await self.bus.connect()
@@ -77,29 +77,36 @@ async def _wait_for_unit_state(unit_name: str,
                                attribute_name: str,
                                attribute_values: Iterable[str],
                                target_match_state: bool,
-                               polling_interval_sec: float = 5.) -> None:
+                               polling_interval_sec: float = 5.,
+                               *,
+                               bus_type: BusType = BusType.SYSTEM) -> UnitState:
     state_filter = UnitStateFilter(attribute_name, attribute_values)
-    async with SystemDBusInterfaceContext() as interface:
+    async with SystemDBusInterfaceContext(bus_type) as interface:
         while True:
             states = await get_unit_states([unit_name], interface)
-            if state_filter.matches(states[unit_name]) == target_match_state:
-                return
+            state = states[unit_name]
+            if state_filter.matches(state) == target_match_state:
+                return state
             await asyncio.sleep(polling_interval_sec)
 
 
 async def wait_until_unit_state(unit_name: str,
                                 attribute_name: str,
                                 attribute_values: Iterable[str],
-                                polling_interval_sec: float = 5.) -> None:
+                                polling_interval_sec: float = 5.,
+                                *,
+                                bus_type: BusType = BusType.SYSTEM) -> UnitState:
     """ Waits until <unit_name> reaches the given state: i.e. the given systemd
     <attribute_name> - which is one of "load_state", "active_state" or
-    "sub_state" - has one of the values in <attribute_values>.
+    "sub_state" - has one of the values in <attribute_values>. Returns the
+    matching state. Use BusType.SESSION for user units.
     """
-    await _wait_for_unit_state(unit_name,
-                               attribute_name,
-                               attribute_values,
-                               True,
-                               polling_interval_sec=polling_interval_sec)
+    return await _wait_for_unit_state(unit_name,
+                                      attribute_name,
+                                      attribute_values,
+                                      True,
+                                      polling_interval_sec=polling_interval_sec,
+                                      bus_type=bus_type)
 
 
 async def wait_while_unit_state(unit_name: str,
