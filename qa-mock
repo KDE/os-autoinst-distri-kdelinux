@@ -15,26 +15,31 @@ def _mock(options: list[str]) -> None:
     subprocess.run([_MOCK_SCRIPT, *options], check=True)
 
 
-def _enter_mock() -> None:
-    print("Waiting for openQA to finish starting…", flush=True)
+def _enter_mock() -> int:
+    waiting = False
+
     while subprocess.run(
         ["podman", "exec", "openqa-single-instance", "curl", "-fs", "http://localhost"],
         stdout=subprocess.DEVNULL,
         check=False,
     ).returncode:
+        if not waiting:
+            print("Waiting for openQA to finish starting…", flush=True)
+            waiting = True
+
         time.sleep(2)
 
-    subprocess.run(
+    return subprocess.run(
         ["podman", "exec", "-it", "openqa-single-instance", "bash"],
-        check=True,
-    )
+        check=False,
+    ).returncode
 
 
 def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "enter":
-        _enter_mock()
-    else:
-        _mock(sys.argv[1:])
+        sys.exit(_enter_mock())
+
+    _mock(sys.argv[1:])
 
 
 if __name__ == "__main__":
