@@ -38,8 +38,14 @@ from lib.worker.local_update import (
     inspect_build_output,
     serve_local_update,
 )
-from lib.worker.test_layout import staged_casedir
-from lib.worker.test_manifest import Flow, Manifest, SuiteAction, VersionSelector
+from lib.worker.test_layout import stage_unit_suite, staged_casedir
+from lib.worker.test_manifest import (
+    Flow,
+    Manifest,
+    SuiteAction,
+    UnitManifest,
+    VersionSelector,
+)
 
 logger = get_logger(__name__)
 
@@ -471,6 +477,137 @@ def run_jobs(
             )
     except (LocalUpdateError, DownloadError) as error:
         raise JobFlowError(str(error)) from error
+
+
+def run_unit_jobs(
+    *,
+    repo_root: Path,
+    upstream: Manifest,
+    unit: UnitManifest,
+    worker_class: str | None = None,
+) -> None:
+    """Set up the OS harness, running pre, unit, and post tests."""
+    harness = upstream.unit_harness
+
+    if harness is None:
+        manifest_path = upstream.test_root / "tests.toml"
+        raise JobFlowError(f"{manifest_path} needs a unit.harness table")
+
+    # Find the flow that publishes the harness disk so we're not pulling something
+    # that's no longer published by anything.
+    producers = []
+
+    for flow in upstream.flows.values():
+        for reference in flow.artifact.push:
+            artifact_name = reference.name or reference.suite
+
+            if artifact_name == harness.artifact:
+                producers.append((flow, reference))
+
+    if len(producers) != 1:
+        raise JobFlowError(
+            f"Unit harness artifact {harness.artifact!r} needs one publishing flow"
+        )
+
+    flow, reference = producers[0]
+
+    branch = os.environ.get("ARTIFACT_BRANCH", unit.branch)
+    variant = os.environ.get("VARIANT", "testing")
+    # The mock points this at its local bucket.
+    artifact_url = os.environ.get("ARTIFACT_READ_URL", harness.url)
+    source = reader(artifact_url)
+
+    # Match the defaults for variables from the producing flow so there's no
+    # weirdness there.
+    artifact_variables = {
+        variable: flow.defaults.get(variable)
+        for variable in flow.variables
+    }
+
+    identity = artifact_bundle.Identity(
+        project=upstream.distri,
+        branch=branch,
+        variant=variant,
+        architecture="x86_64",
+        suite=reference.suite,
+        name=reference.name,
+        build="",  # Filled in by find_artifact below.
+        variables=artifact_variables,
+    )
+    published = find_artifact(source, identity, harness.version)
+
+    if published is None:
+        raise JobFlowError(
+            f"No published {harness.artifact!r} artifact for {branch} ({variant})"
+        )
+
+    # Give the job its own copy of the disk, firmware, and sysext.
+    # This is so jobs can run in parallel (i.e. in mock), and so each
+    # invocation has an unambiguous set of files to clean up.
+    suite_name = f"unit-{unit.project_dir.name}"
+    work_id = os.environ.get("CI_JOB_ID") or uuid.uuid4().hex
+    share = lib.worker.job._OPENQA_SHARE_PATH
+    disk = share / f"unit-{work_id}.qcow2"
+    firmware = share / f"unit-{work_id}.bin"
+    sysext_name = f"unit-{work_id}.img"
+
+    with (
+        tempfile.TemporaryDirectory(prefix="openqa-unit-") as temporary,
+        ExitStack() as cleanup,
+    ):
+        cleanup.callback(disk.unlink, missing_ok=True)
+        cleanup.callback(firmware.unlink, missing_ok=True)
+        cleanup.callback((share / sysext_name).unlink, missing_ok=True)
+
+        work_dir = Path(temporary)
+
+        manifest = stage_unit_suite(
+            work_dir / "openqa",
+            upstream,
+            harness,
+            unit,
+            suite_name,
+        )
+
+        sysext_image = lib.worker.sysext.build_sysext(
+            repo_root=repo_root,
+            manifest=manifest,
+            sysext_image=work_dir / sysext_name,
+            flatpak_bundle=unit.flatpak_bundle,
+        )
+
+        restore_artifact(source, published, disk, firmware)
+
+        logger.info("Restored %s for %s", published.key, suite_name)
+
+        runner = JobFlow(
+            client=OpenQA_Client(
+                server=os.environ["OPENQA_HOST_ADDR"],
+                scheme=os.environ.get("OPENQA_SCHEME", "https"),
+            ),
+            group=_job_group(upstream.name, upgrade=False),
+            worker_class=worker_class,
+            manifest=manifest,
+            repo_root=repo_root,
+        )
+
+        config = lib.worker.job.JobConfig(
+            name=suite_name,
+            hdd=disk,
+            pflash=firmware,
+            sysext=sysext_image,
+            build=published.build,
+            variant=variant,
+            flavor="unit",
+            casedir=manifest.test_root,
+            distri=manifest.distri,
+            variables=flow.defaults,
+        )
+
+        runner.run_job(config)
+
+        if runner.tests_failed:
+            raise JobFlowError("one or more unit tests failed")
 
 
 def _run_resolved_jobs(

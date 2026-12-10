@@ -4,6 +4,8 @@
 
 import argparse
 import os
+import subprocess
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -19,7 +21,7 @@ from lib.worker.artifact_publish import (
 from lib.worker.image_storage import ArtifactError, writer
 from lib.worker.job_flow import JobFlowError
 from lib.worker.test_layout import staged_casedir
-from lib.worker.test_manifest import Flow, Manifest
+from lib.worker.test_manifest import Flow, Manifest, UnitManifest
 
 log = get_logger(__name__)
 repo_root = Path(__file__).resolve().parent
@@ -36,6 +38,19 @@ def _parser() -> argparse.ArgumentParser:
 
     command_parser = commands.add_parser("build-sysext")
     _add_project_dir(command_parser)
+
+    command_parser = commands.add_parser(
+        "unit",
+        help="run app tests on a published OS artifact",
+    )
+    _add_project_dir(command_parser)
+
+    command_parser.add_argument(
+        "--harness-dir",
+        type=Path,
+        metavar="DIR",
+        help="use a local OS checkout for the unit harness",
+    )
 
     command_parser = commands.add_parser("job")
     _add_project_dir(command_parser)
@@ -88,7 +103,7 @@ def _add_project_dir(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=project_dir,
         metavar="DIR",
-        help="project checkout containing openqa/ and mkosi.output/ (default: %(default)s)",
+        help="project checkout containing openqa/ (default: %(default)s)",
     )
 
 
@@ -197,6 +212,59 @@ def _run_worker(
         _log_artifact_url()
 
 
+def _run_unit(
+    project_dir: Path,
+    test_root: Path,
+    harness_dir: Path | None,
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="openqa-harness-") as temporary:
+        try:
+            unit = UnitManifest.load(project_dir, test_root)
+
+            if harness_dir is None:
+                harness_dir = Path(temporary) / "harness"
+
+                subprocess.run(
+                    [
+                        "git",
+                        "clone",
+                        "--depth",
+                        "1",
+                        "--branch",
+                        unit.branch,
+                        "--",
+                        unit.source,
+                        str(harness_dir),
+                    ],
+                    check=True,
+                )
+
+            upstream = Manifest.load(harness_dir.expanduser() / "openqa")
+        except subprocess.CalledProcessError as error:
+            raise JobFlowError("Could not check out the unit harness") from error
+        except (TypeError, ValueError) as error:
+            raise JobFlowError(str(error)) from error
+
+        worker = None
+        worker_class = None
+
+        if not os.environ.get("MOCK_MODE"):
+            worker_class = bootstrap.get_worker_class()
+            worker = bootstrap.start_worker()
+
+        try:
+            job_flow.run_unit_jobs(
+                repo_root=repo_root,
+                upstream=upstream,
+                unit=unit,
+                worker_class=worker_class,
+            )
+        finally:
+            if worker is not None:
+                worker.terminate()
+                worker.wait()
+
+
 def main() -> None:
     parser = _parser()
     args = parser.parse_args()
@@ -238,6 +306,11 @@ def main() -> None:
     test_root = project_dir / Path(
         os.environ.get("TEST_PROJECT_OPENQA_DIR") or "openqa"
     ).expanduser()
+
+    if args.command == "unit":
+        _run_unit(project_dir, test_root, args.harness_dir)
+        return
+
     image_dir = project_dir / Path(
         os.environ.get("TEST_PROJECT_OUTPUT_DIR") or "mkosi.output"
     ).expanduser()

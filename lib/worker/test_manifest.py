@@ -86,6 +86,57 @@ class Flow:
 
 
 @dataclass(frozen=True)
+class UnitHarness:
+    """The state and test harness supplied by the upstream OS manifest."""
+
+    artifact: str
+    url: str
+    version: VersionSelector | str
+    pre: tuple[Test, ...]
+    post: tuple[Test, ...]
+
+
+@dataclass(frozen=True)
+class UnitManifest:
+    """The app payload and test modules declared in `unit_tests.toml`."""
+
+    project_dir: Path
+    test_root: Path
+    source: str
+    branch: str
+    tests: tuple[Test, ...]
+    flatpak_bundle: Path
+
+    @classmethod
+    def load(cls, project_dir: Path, test_root: Path) -> UnitManifest:
+        """Load the app's unit test manifest."""
+        manifest_path = test_root / "unit_tests.toml"
+        data = tomllib.loads(manifest_path.read_text())
+
+        unit = _unit_table(data.get("unit"), "unit")
+        harness = _unit_table(unit.get("harness"), "unit.harness")
+
+        bundle_path = _validate_string(unit, "flatpak-bundle", "unit")
+        flatpak_bundle = project_dir / bundle_path
+
+        if not flatpak_bundle.is_file():
+            raise FileNotFoundError(flatpak_bundle)
+
+        source = _validate_string(harness, "source", "unit.harness")
+        branch = _validate_string(harness, "branch", "unit.harness")
+        tests = _load_tests(test_root / "tests", unit.get("tests"), "unit.tests")
+
+        return cls(
+            project_dir=project_dir,
+            test_root=test_root,
+            source=source,
+            branch=branch,
+            tests=tests,
+            flatpak_bundle=flatpak_bundle,
+        )
+
+
+@dataclass(frozen=True)
 class Manifest:
     """Representation of a tests.toml file and its declared test suites."""
 
@@ -96,6 +147,7 @@ class Manifest:
     distri: str
     suites: Mapping[str, Suite]
     flows: Mapping[str, Flow]
+    unit_harness: UnitHarness | None = None
 
     @classmethod  # factory method
     def load(cls, test_root: Path) -> Manifest:
@@ -147,6 +199,7 @@ class Manifest:
             distri=distri,
             suites=MappingProxyType(suites),  # read-only view over a dict
             flows=MappingProxyType(flows),
+            unit_harness=_load_unit_harness(test_root / "tests", data),
         )
 
     @property
@@ -181,6 +234,70 @@ def _validate_string(data: dict[str, object], key: str, prefix: str) -> str:
     if not value:
         raise ValueError(f"{prefix} requires non-empty {key!r}")
     return value
+
+
+def _unit_table(raw: object, name: str) -> dict:
+    if not isinstance(raw, dict):
+        raise TypeError(f"{name} must be a table")
+
+    return raw
+
+
+def _load_unit_harness(source_dir: Path, data: dict) -> UnitHarness | None:
+    if "unit" not in data:
+        return None
+
+    unit = _unit_table(data["unit"], "unit")
+
+    if "harness" not in unit:
+        return None
+
+    harness = _unit_table(unit["harness"], "unit.harness")
+    artifact = _unit_table(harness.get("artifact"), "unit.harness.artifact")
+    pull = _validate_string(artifact, "pull", "unit.harness.artifact")
+    url = _validate_string(artifact, "url", "unit.harness.artifact")
+
+    if not re.fullmatch(r"[\w-]+", pull):
+        raise ValueError("unit.harness.artifact.pull must be an artifact name")
+
+    version = _load_artifact_version(artifact.get("version"), "unit.harness")
+
+    if version == VersionSelector.PREVIOUS:
+        raise ValueError(
+            "unit.harness.artifact.version must be latest or a build number"
+        )
+
+    if version is None:
+        version = VersionSelector.LATEST
+
+    pre = _load_tests(source_dir, harness.get("pre", []), "unit.harness.pre")
+    post = _load_tests(source_dir, harness.get("post", []), "unit.harness.post")
+
+    return UnitHarness(
+        artifact=pull,
+        url=url,
+        version=version,
+        pre=pre,
+        post=post,
+    )
+
+
+def _load_artifact_version(
+    version: object,
+    context: str,
+) -> VersionSelector | str | None:
+    if isinstance(version, str) and version in VersionSelector:
+        return VersionSelector(version)
+
+    if version is not None and (
+        not isinstance(version, str) or not re.fullmatch(r"[0-9]{12}", version)
+    ):
+        raise ValueError(
+            f"{context} artifact.version must be latest, previous "
+            "or a quoted build number"
+        )
+
+    return version
 
 
 def _load_artifact_reference(
@@ -260,19 +377,7 @@ def _load_artifact_policy(
         if [pull.suite] != settings["suites"][:1]:
             raise ValueError(f"Flow {name!r} may only pull its first suite")
 
-    # Named selectors become enum members; exact build numbers stay strings.
-    version = raw.get("version")
-
-    if isinstance(version, str) and version in VersionSelector:
-        version = VersionSelector(version)
-    elif version is not None and (
-        not isinstance(version, str) or not re.fullmatch(r"[0-9]{12}", version)
-    ):
-        raise ValueError(
-            f"Flow {name!r} artifact.version must be latest, previous "
-            "or a quoted build number"
-        )
-
+    version = _load_artifact_version(raw.get("version"), f"Flow {name!r}")
     if pull is not None and version is None:
         version = VersionSelector.LATEST
 
@@ -362,12 +467,19 @@ def _load_suite(
 
     action = _validate_string(settings, "action", f"Suite {name!r}")
 
-    raw_tests = settings.get("tests")
-    if not isinstance(raw_tests, list):
-        raise TypeError(f"Suite {name!r} must define a tests array")
-
-    tests = tuple(_load_test(source_dir, raw_test) for raw_test in raw_tests)
+    tests = _load_tests(source_dir, settings.get("tests"), f"Suite {name!r} tests")
     return Suite(name=name, action=SuiteAction(action), tests=tests)
+
+
+def _load_tests(
+    source_dir: Path,
+    entries: object,
+    context: str,
+) -> tuple[Test, ...]:
+    if not isinstance(entries, list):
+        raise TypeError(f"{context} must be an array")
+
+    return tuple(_load_test(source_dir, entry) for entry in entries)
 
 
 def _load_test(source_dir: Path, raw_settings: object) -> Test:

@@ -6,11 +6,20 @@ import shutil
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from lib.common.paths import UNIT_FLATPAK_BUNDLE
 from lib.worker.test_library import stage_libraries
-from lib.worker.test_manifest import Manifest, Test, TestKind
+from lib.worker.test_manifest import (
+    Manifest,
+    Suite,
+    SuiteAction,
+    Test,
+    TestKind,
+    UnitHarness,
+    UnitManifest,
+)
 
 _SYSEXT_TEST_ROOT = Path("usr/lib/kde-linux-openqa/tests")
 
@@ -20,12 +29,106 @@ class StagedCaseDir:
     path: Path
 
 
+def stage_unit_suite(
+    destination: Path,
+    upstream: Manifest,
+    harness: UnitHarness,
+    unit: UnitManifest,
+    suite_name: str,
+) -> Manifest:
+    """
+    Stage the harness and app as a single test suite.
+    Called in job_flow.run_unit_jobs().
+    """
+    tests_dir = destination / "tests"
+    tests_dir.mkdir(parents=True)
+    (destination / "needles").mkdir()
+
+    # Stage needles and helper libraries from both checkouts.
+    for root in (upstream.test_root, unit.test_root):
+        for directory in ("needles", "lib"):
+            source = root / directory
+
+            if source.is_dir():
+                shutil.copytree(
+                    source,
+                    destination / directory,
+                    dirs_exist_ok=True,
+                )
+
+    # Keep the upstream paths so the harness can find its tests and overrides.
+    harness_tests = harness.pre + harness.post
+
+    for test in harness_tests:
+        for path in (test.path, test.override):
+            if path is None:
+                continue
+
+            target = tests_dir / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(upstream.test_dir / path, target)
+
+    tests = list(harness.pre)
+
+    # Generate a test that runs before the app's tests to install its flatpak
+    # bundle.
+    install_test = Test(
+        path=Path("unit/install_flatpak.py"),
+        kind=TestKind.OPENQA,
+        user="installed",
+        timeout=600,
+        fatal=True,
+    )
+
+    command = f"flatpak install --user --noninteractive --bundle {UNIT_FLATPAK_BUNDLE}"
+    installer = tests_dir / install_test.path
+    installer.parent.mkdir(exist_ok=True)
+    installer.write_text(_render_wrapper(install_test, command=command))
+
+    tests.append(install_test)
+
+    # Give the app its own paths in the CASEDIR and the sysext.
+    if unit.tests:
+        app_dir = Path("app")
+        shutil.copytree(unit.test_root / "tests", tests_dir / app_dir)
+
+        for test in unit.tests:
+            override = None
+
+            if test.override is not None:
+                override = app_dir / test.override
+
+            staged_test = replace(
+                test,
+                path=app_dir / test.path,
+                override=override,
+            )
+
+            tests.append(staged_test)
+
+    tests.extend(harness.post)
+
+    suite = Suite(
+        name=suite_name,
+        action=SuiteAction.TEST,
+        tests=tuple(tests),
+    )
+
+    return replace(
+        upstream,
+        test_root=destination,
+        suites={suite.name: suite},
+        flows={},
+    )
+
+
 def stage_sut_tests(
     sysext_root: Path,
     manifest: Manifest,
 ) -> None:
     """
     Package all the SUT tests and ship them in the sysext.
+    Called by build_sysext().
     """
 
     # Clear out any SUT test contents from an earlier sysext build.
@@ -41,7 +144,7 @@ def stage_sut_tests(
         shutil.copy2(manifest.test_dir / test.path, destination)
 
 
-def _render_wrapper(test: Test) -> str:
+def _render_wrapper(test: Test, *, command: str | None = None) -> str:
     """
     Automatically generate wrappers for SUT tests on the openQA side.
     """
@@ -88,10 +191,17 @@ def _render_wrapper(test: Test) -> str:
         ]
     )
 
-    run_arguments = [repr(test.path.as_posix())]
+    if command is None:
+        method = f"run_{test.kind.value}"
+        run_arguments = [repr(test.path.as_posix())]
+    else:
+        method = "run_cmdline"
+        run_arguments = [repr(command)]
+
     if test.user:
         run_arguments.append(f"user=user_manager.{test.user}()")
-    lines.append(f"    test.run_{test.kind.value}({', '.join(run_arguments)})")
+
+    lines.append(f"    test.{method}({', '.join(run_arguments)})")
     lines.append("")
     return "\n".join(lines)
 

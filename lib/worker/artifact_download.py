@@ -29,13 +29,16 @@ def find_artifact(
     store,
     identity: Identity,
     selector: VersionSelector | str,
-    target: str,
+    target: str | None = None,
 ) -> Identity | None:
     """Find the newest matching artifact for a version selector."""
     artifacts = read_catalog(store, identity.branch)
     versions = sorted({key.split("/")[1] for key in artifacts})
 
     if selector == VersionSelector.PREVIOUS:
+        if target is None:
+            raise ValueError("The previous artifact selector requires a target build")
+
         versions = [version for version in versions if version < target]
     elif selector != VersionSelector.LATEST:
         versions = [version for version in versions if version == selector]

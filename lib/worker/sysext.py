@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from lib.common.log import get_logger
-from lib.common.paths import OPENQA_SSH_PRIVATE_KEY
+from lib.common.paths import OPENQA_SSH_PRIVATE_KEY, UNIT_FLATPAK_BUNDLE
 from lib.worker.test_layout import stage_sut_tests
 from lib.worker.test_library import stage_libraries
 from lib.worker.test_manifest import Manifest
@@ -165,8 +165,9 @@ def build_sysext(
     public_key_b64: str | None = None,
     disable_caibx: bool = False,
     verify_updates: bool = True,
+    sysext_image: Path = Path("openqa-sysext.img"),
+    flatpak_bundle: Path | None = None,
 ) -> Path:
-    sysext_image = Path("openqa-sysext.img")
     os.environ["SYSEXT_IMG"] = str(sysext_image)
 
     # Build the openQA sysext for the SUT.
@@ -196,6 +197,13 @@ def build_sysext(
             sysext_root,
             ignore=ignore_generated,
         )
+
+        # Merge the flatpak bundle of the app being unit tested, if one exists.
+        # This is installed by an inserted `install_flatpak` test before the
+        # app's tests are run.
+        if flatpak_bundle is not None:
+            bundle_destination = sysext_root / UNIT_FLATPAK_BUNDLE.lstrip("/")
+            shutil.copy2(flatpak_bundle, bundle_destination)
 
         # Use the same helper libraries on the worker and in the SUT.
         sysext_lib = sysext_root / "usr" / "lib" / "kde-linux-openqa" / "lib"
