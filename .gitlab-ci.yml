@@ -5,112 +5,35 @@ include:
     file:
       - /gitlab-templates/reuse-lint.yml
       - /gitlab-templates/blocks/workflow.yml
+  - project: sysadmin/ci-utilities
+    file: /gitlab-templates/openqa.yml
+    inputs:
+      bucket: kde-linux-qa
+      matrix:
+        - OPENQA_FLOW: [install, upgrade, rolling-upgrade]
+        - OPENQA_FLOW: [install, upgrade, rolling-upgrade]
+          OPENQA_FLAVOR_SUFFIX: "-encrypted"
+          FDE_INSTALL: "1"
+      needs: []
 
 stages:
   - validate
   - test
-  - promote
 
-variables:
-  TEST_REPOSITORY: https://invent.kde.org/kde-linux/kde-linux.git
-  TEST_REVISION: master
-  ARTIFACT_READ_URL: https://s3.kde.org/kde-linux-qa
-  ARTIFACT_UPLOAD_URL: s3+https://s3.kde.org/kde-linux-qa
-  ARTIFACT_TOKEN_URL: https://tokens.kde.org/minio/gitlab
-  ARTIFACT_BRANCH: master
-  ARTIFACT_PUBLISH_REPOSITORY: https://invent.kde.org/kde-linux/kde-linux.git
-  ARTIFACT_PUBLISH_PROJECT: kde-linux/os-autoinst-distri-kdelinux
-
-reuse:
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "pipeline"
-      when: never
-    - when: always
-
-.test-base:
-  image: s3.kde.org/ci-vm-images/suse-openqa-worker
-  # Their artifacts land in gitlab-artifacts/ owned by the job user.
-  dependencies: []
-  tags:
-    - VM
-    - amd64
+# Test changes to this repository against KDE Linux's tests and its latest public image.
+openqa:
   variables:
-    OPENQA_HOST_ADDR: openqa.kde.org
-    VARIANT: testing
-    WORKER_FLOW: install
-    WORKER_ARGS: ""
+    OPENQA_FRAMEWORK_DIR: $CI_PROJECT_DIR
+    OPENQA_PROJECT_DIR: $CI_PROJECT_DIR/test-project
+    TEST_REPOSITORY: https://invent.kde.org/kde-linux/kde-linux.git
+    TEST_REVISION: master
+    ARTIFACT_BRANCH: master
   rules:
     - if: $CI_MERGE_REQUEST_IID
       when: manual
     - when: always
-  allow_failure: false
-  id_tokens:
-    MINIO_OIDC:
-      aud: https://tokens.kde.org
   before_script:
-    - git init test-project
-    - git -C test-project remote add origin "$TEST_REPOSITORY"
-    - git -C test-project fetch --depth 1 origin "$TEST_REVISION"
-    - git -C test-project checkout --detach FETCH_HEAD
-    - |
-      if [ "${ENCRYPTION:-plain}" = encrypted ]; then
-        WORKER_ARGS="${WORKER_ARGS:+$WORKER_ARGS }--var FDE_INSTALL=1 --flavor-suffix=-encrypted"
-      fi
-  script:
-    - rm -rf "$CI_PROJECT_DIR/gitlab-artifacts"
-    - mkdir -p "$CI_PROJECT_DIR/gitlab-artifacts"
-    - chmod 0777 "$CI_PROJECT_DIR/gitlab-artifacts"
-    - ./setup.sh ./qa worker "$WORKER_FLOW" --project-dir "$CI_PROJECT_DIR/test-project" $WORKER_ARGS
-
-  artifacts:
-    when: always
-    reports:
-      junit:
-        - gitlab-artifacts/*-results.xml
-    paths:
-      - gitlab-artifacts/worker.log
-      - gitlab-artifacts/*-results.xml
-
-test:
-  extends: .test-base
-  stage: test
-  parallel:
-    matrix:
-      - WORKER_FLOW: [install, upgrade, rolling-upgrade]
-        ENCRYPTION: [plain, encrypted]
-
-.artifact-job:
-  stage: promote
-  image: s3.kde.org/ci-vm-images/suse-openqa-worker
-  tags:
-    - VM
-    - amd64
-  dependencies: []
-  id_tokens:
-    MINIO_OIDC:
-      aud: https://tokens.kde.org
-  resource_group: artifact
-  rules:
-    - if: >-
-        $CI_PROJECT_PATH != $ARTIFACT_PUBLISH_PROJECT ||
-        $TEST_REPOSITORY != $ARTIFACT_PUBLISH_REPOSITORY ||
-        $CI_PIPELINE_SOURCE == "merge_request_event" ||
-        $TEST_PIPELINE_SOURCE == "merge_request_event" ||
-        $CI_MERGE_REQUEST_IID
-      when: never
-    - if: >-
-        $CI_COMMIT_REF_PROTECTED == "true" &&
-        $TEST_REF_PROTECTED == "true"
-    - when: never
-
-promote-artifacts:
-  extends: .artifact-job
-  script:
-    # This also prunes old artifacts per artifact.keep retention policy.
-    - ./setup.sh ./qa artifacts-promote
-
-discard-artifacts:
-  extends: .artifact-job
-  when: on_failure
-  script:
-    - ./setup.sh ./qa artifacts-discard
+    - !reference [.openqa_base, before_script]
+    - git init "$OPENQA_PROJECT_DIR"
+    - git -C "$OPENQA_PROJECT_DIR" fetch --depth 1 "$TEST_REPOSITORY" "$TEST_REVISION"
+    - git -C "$OPENQA_PROJECT_DIR" checkout --detach FETCH_HEAD

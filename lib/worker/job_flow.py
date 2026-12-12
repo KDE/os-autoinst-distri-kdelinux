@@ -410,7 +410,11 @@ def run_jobs(
             + ", ".join(sorted(unknown_variables))
         )
 
-    variables = flow.defaults | variables
+    # Get flow variables from the environment for CI.
+    environment = {
+        name: os.environ[name] for name in flow.variables if os.environ.get(name)
+    }
+    variables = flow.defaults | environment | variables
 
     if not mock_mode and worker_class is None:
         raise JobFlowError(

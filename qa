@@ -397,6 +397,11 @@ if __name__ == "__main__":
     except OSError as error:
         log.critical("Worker filesystem operation failed: %s", error)
         raise SystemExit(1)
-    except (JobFlowError, job.InvalidJobError, ArtifactError) as error:
+    except (
+        JobFlowError,
+        job.InvalidJobError,
+        ArtifactError,
+        bootstrap.WorkerConfigurationError,
+    ) as error:
         log.critical("Job flow failed: %s", error)
         raise SystemExit(1)

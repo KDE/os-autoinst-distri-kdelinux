@@ -8,6 +8,7 @@ import time
 from functools import cache
 from pathlib import Path
 
+import requests
 from openqa_client.client import OpenQA_Client
 from openqa_client.exceptions import OpenQAClientError
 
@@ -17,6 +18,7 @@ logger = get_logger(__name__)
 
 _WORKERS_CONFIG = Path("/etc/openqa/workers.ini")
 _CLIENT_CONFIG = Path("/etc/openqa/client.conf")
+_TOKEN_URL = "https://tokens.kde.org/"
 _CACHE_DATABASE = Path("/var/lib/openqa/cache/cache.sqlite")
 
 
@@ -31,12 +33,47 @@ def get_worker_class() -> str:
     return f"kde-linux-worker-{os.environ['CI_RUNNER_SHORT_TOKEN']}-{os.environ['CI_JOB_ID']}"
 
 
+def _api_credentials() -> tuple[str, str]:
+    """
+    Get the openQA API key and secret from the environment, or exchange the
+    GitLab OIDC token for them.
+    """
+    api_key = os.environ.get("OPENQA_API_KEY")
+    api_secret = os.environ.get("OPENQA_API_SECRET")
+
+    if api_key and api_secret:
+        return api_key, api_secret
+
+    token = os.environ.get("OPENQA_OIDC")
+
+    if not token:
+        raise WorkerConfigurationError(
+            "openQA needs OPENQA_API_KEY and OPENQA_API_SECRET, or OPENQA_OIDC"
+        )
+
+    # TODO: The token service doesn't hand out openQA keys yet, so the URL and
+    # response format are provisional.
+    try:
+        response = requests.post(_TOKEN_URL, data={"token": token}, timeout=(15, 60))
+        response.raise_for_status()
+        value = response.json()
+        api_key, api_secret = value["key"], value["secret"]
+    except (requests.RequestException, ValueError, KeyError, TypeError) as error:
+        raise WorkerConfigurationError(
+            f"Cannot obtain openQA credentials from {_TOKEN_URL}: {error!r}"
+        ) from error
+
+    if not all(isinstance(item, str) and item for item in (api_key, api_secret)):
+        raise WorkerConfigurationError("Token service returned incomplete openQA credentials")
+
+    return api_key, api_secret
+
+
 def start_worker() -> subprocess.Popen[bytes]:
     """Configures and starts the openQA worker daemon for CI and local worker runs."""
 
     host = os.environ["OPENQA_HOST_ADDR"]
-    api_key = os.environ["OPENQA_API_KEY"]
-    api_secret = os.environ["OPENQA_API_SECRET"]
+    api_key, api_secret = _api_credentials()
     scheme = os.environ.get("OPENQA_SCHEME", "https")
 
     # Setting CRITICAL_LOAD_AVG_THRESHOLD might prevent jobs getting stuck in the scheduled
@@ -89,6 +126,7 @@ def start_worker() -> subprocess.Popen[bytes]:
     runner_env.pop("VIRTUAL_ENV_PROMPT", None)
     runner_env.pop("PYTHONHOME", None)
     runner_env.pop("MINIO_OIDC", None)
+    runner_env.pop("OPENQA_OIDC", None)
 
     path_parts = runner_env.get("PATH", "").split(os.pathsep)
     path_parts.remove(str(Path(sys.executable).parent))
