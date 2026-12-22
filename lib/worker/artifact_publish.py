@@ -95,7 +95,11 @@ def _verify_stored_bundle(
     """
     Verify artifact files, returning their identity and retention setting.
     """
-    with tempfile.TemporaryDirectory(prefix="verify-artifact-") as temporary:
+    # Disks don't fit in /tmp, as this is usually a tmpfs.
+    with tempfile.TemporaryDirectory(
+        prefix="verify-artifact-",
+        dir="/var/tmp",
+    ) as temporary:
         directory = Path(temporary)
         identity = download_bundle(store, source, directory)
         metadata = decode_json((directory / "metadata.json").read_bytes(), source)

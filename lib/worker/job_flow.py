@@ -573,7 +573,11 @@ def _run_resolved_jobs(
     # Run the test flow and its individual suites, capturing artifacts when
     # necessary.
     with (
-        tempfile.TemporaryDirectory(prefix="openqa-artifacts-") as temporary,
+        # Disks don't fit in /tmp, as this is usually a tmpfs.
+        tempfile.TemporaryDirectory(
+            prefix="openqa-artifacts-",
+            dir="/var/tmp",
+        ) as temporary,
         ExitStack() as cleanup,
     ):
         # Remove this flow's private working files on success or failure.
