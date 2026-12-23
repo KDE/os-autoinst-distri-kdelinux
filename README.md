@@ -294,6 +294,17 @@ Test paths are relative to `openqa/tests/`, as per OS testing.
 `flatpak-bundle` is the path to the app's Flatpak bundle, relative to the app checkout. 
 The runner installs it for the test user after the harness's `pre` tests complete.
 
+Projects that can't be installed as Flatpaks - i.e. KDE Frameworks - use `buildstream-element` instead
+and are installed directly atop `/usr` with a sysext:
+
+```toml
+[unit]
+buildstream-element = "kde-buildstream.bst:kde/kcoreaddons.bst"
+```
+
+`./qa unit-build` builds the project from its [BuildStream](https://buildstream.build) element in the OS, and has to
+run before `./qa unit`. It requires `bst`.
+
 `[unit.harness]` chooses the OS, by the repository and branch of its tests.
 
 That OS declares how to run app tests on it in the `[unit.harness]` of its own `tests.toml`.
@@ -317,7 +328,7 @@ post = [
 ]
 ```
 
-`./qa unit` checks out the configured repository and branch, or uses a local
+`./qa unit` and `./qa unit-build` check out the configured repository and branch, or use a local
 checkout passed with `--harness-dir`.
 
 ### Running tests locally
@@ -481,6 +492,7 @@ which clone this repository to run tests in the project's pipeline:
 |---|---|
 | `openqa.yml` | Runs the flows in `tests.toml` against an OS image, then promotes or discards the captured artifacts. Used by [kde-linux](https://invent.kde.org/kde-linux/kde-linux) after each image build. |
 | `openqa-unit.yml` | Runs the tests in `unit_tests.toml` against an app built in the same pipeline. |
+| `openqa-build.yml` | Builds the project's BuildStream element for `openqa-unit.yml`. |
 
 This repository's pipeline uses `openqa.yml` to test changes to the framework against
 KDE Linux's `master` branch and latest public image.
@@ -564,6 +576,18 @@ is manual, and `openqa-unit` doesn't run until someone starts it.
 
 Then set `flatpak-bundle` in `openqa/unit_tests.toml` to the bundle saved by that job, which is
 `<project>.flatpak` by default.
+
+To test a `buildstream-element` instead, include `openqa-build.yml` passing its job:
+
+```yaml
+include:
+  - project: kde-linux/os-autoinst-distri-kdelinux
+    file: /gitlab-templates/openqa-build.yml
+  - project: kde-linux/os-autoinst-distri-kdelinux
+    file: /gitlab-templates/openqa-unit.yml
+    inputs:
+      needs: [openqa-build]
+```
 
 The chosen OS needs to have published the artifact its harness starts from.
 

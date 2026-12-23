@@ -4,7 +4,7 @@
 spec:
   inputs:
     needs:
-      description: Job building the Flatpak to test
+      description: Job building the Flatpak or BuildStream element to test
       type: array
 ---
 include:

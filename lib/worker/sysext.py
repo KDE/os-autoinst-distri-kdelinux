@@ -167,6 +167,7 @@ def build_sysext(
     verify_updates: bool = True,
     sysext_image: Path = Path("openqa-sysext.img"),
     flatpak_bundle: Path | None = None,
+    install_tree: Path | None = None,
 ) -> Path:
     os.environ["SYSEXT_IMG"] = str(sysext_image)
 
@@ -205,6 +206,21 @@ def build_sysext(
             bundle_destination = sysext_root / UNIT_FLATPAK_BUNDLE.lstrip("/")
             shutil.copy2(flatpak_bundle, bundle_destination)
 
+        # Or merge the install tree, replacing the OS' own files from boot.
+        if install_tree is not None:
+            subprocess.run(
+                [
+                    "tar",
+                    "--extract",
+                    f"--file={install_tree}",
+                    f"--directory={sysext_root}",
+                    "--exclude=./usr/lib/debug",
+                    "--exclude=./usr/src/debug",
+                    "./usr",
+                ],
+                check=True,
+            )
+
         # Use the same helper libraries on the worker and in the SUT.
         sysext_lib = sysext_root / "usr" / "lib" / "kde-linux-openqa" / "lib"
         stage_libraries(sysext_lib, manifest, repo_root=repo_root)
@@ -228,6 +244,7 @@ def build_sysext(
             [
                 "mkfs.erofs",
                 "--quiet",
+                "--all-root",
                 "-L",
                 "kde-openqa-ext",
                 sysext_image,

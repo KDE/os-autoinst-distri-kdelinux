@@ -6,7 +6,8 @@ import argparse
 import os
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 from openqa_client.client import OpenQA_Client
@@ -50,6 +51,13 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         metavar="DIR",
         help="use a local OS checkout for the unit harness",
+    )
+
+    commands.add_parser(
+        "unit-build",
+        help="build the BuildStream element of a project for unit testing",
+        parents=[command_parser],
+        add_help=False,
     )
 
     command_parser = commands.add_parser("job")
@@ -212,11 +220,13 @@ def _run_worker(
         _log_artifact_url()
 
 
-def _run_unit(
+@contextmanager
+def _unit_checkout(
     project_dir: Path,
     test_root: Path,
     harness_dir: Path | None,
-) -> None:
+) -> Iterator[tuple[UnitManifest, Path]]:
+    """Load the project's unit manifest, and check out the OS it's tested on."""
     with tempfile.TemporaryDirectory(prefix="openqa-harness-") as temporary:
         try:
             unit = UnitManifest.load(project_dir, test_root)
@@ -238,10 +248,31 @@ def _run_unit(
                     ],
                     check=True,
                 )
-
-            upstream = Manifest.load(harness_dir.expanduser() / "openqa")
         except subprocess.CalledProcessError as error:
             raise JobFlowError("Could not check out the unit harness") from error
+        except (TypeError, ValueError) as error:
+            raise JobFlowError(str(error)) from error
+
+        yield unit, harness_dir.expanduser()
+
+
+def _build_unit(
+    project_dir: Path,
+    test_root: Path,
+    harness_dir: Path | None,
+) -> None:
+    with _unit_checkout(project_dir, test_root, harness_dir) as (unit, os_dir):
+        job_flow.build_unit(unit, os_dir)
+
+
+def _run_unit(
+    project_dir: Path,
+    test_root: Path,
+    harness_dir: Path | None,
+) -> None:
+    with _unit_checkout(project_dir, test_root, harness_dir) as (unit, os_dir):
+        try:
+            upstream = Manifest.load(os_dir / "openqa")
         except (TypeError, ValueError) as error:
             raise JobFlowError(str(error)) from error
 
@@ -306,6 +337,10 @@ def main() -> None:
     test_root = project_dir / Path(
         os.environ.get("TEST_PROJECT_OPENQA_DIR") or "openqa"
     ).expanduser()
+
+    if args.command == "unit-build":
+        _build_unit(project_dir, test_root, args.harness_dir)
+        return
 
     if args.command == "unit":
         _run_unit(project_dir, test_root, args.harness_dir)

@@ -483,6 +483,33 @@ def run_jobs(
         raise JobFlowError(str(error)) from error
 
 
+def build_unit(unit: UnitManifest, os_dir: Path) -> None:
+    """Build the project's BuildStream element from a checkout."""
+    element = unit.element
+    install_tree = unit.install_tree
+
+    if element is None or install_tree is None:
+        raise JobFlowError("Only projects with a buildstream-element can be built")
+
+    # Ensure openqa-artifacts/ exists for the tarball.
+    install_tree.parent.mkdir(exist_ok=True)
+
+    def bst(*arguments: str | Path) -> None:
+        subprocess.run(["bst", *arguments, element], cwd=os_dir, check=True)
+
+    try:
+        # Build the checkout we have rather than pulling in its source again.
+        bst("workspace", "open", "--no-checkout", "--directory", unit.project_dir)
+
+        try:
+            bst("build")
+            bst("artifact", "checkout", "--force", "--deps=none", "--tar", install_tree)
+        finally:
+            bst("workspace", "close")
+    except subprocess.CalledProcessError as error:
+        raise JobFlowError(f"Could not build {element}") from error
+
+
 def run_unit_jobs(
     *,
     repo_root: Path,
@@ -491,6 +518,9 @@ def run_unit_jobs(
     worker_class: str | None = None,
 ) -> None:
     """Set up the OS harness, running pre, unit, and post tests."""
+    if unit.install_tree is not None and not unit.install_tree.is_file():
+        raise JobFlowError(f"{unit.install_tree} is missing, run ./qa unit-build first")
+
     harness = upstream.unit_harness
 
     if harness is None:
@@ -578,6 +608,7 @@ def run_unit_jobs(
             manifest=manifest,
             sysext_image=work_dir / sysext_name,
             flatpak_bundle=unit.flatpak_bundle,
+            install_tree=unit.install_tree,
         )
 
         restore_artifact(source, published, disk, firmware)

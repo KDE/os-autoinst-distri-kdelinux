@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: None
+
+include:
+  - project: sysadmin/ci-utilities
+    file: /gitlab-templates/blocks/workflow.yml
+  - local: /gitlab-templates/blocks/openqa.yml
+
+# Builds the project's BuildStream element for openqa-unit to test.
+openqa-build:
+  stage: build
+  image: s3.kde.org/ci-vm-images/kde-linux-builder
+  tags:
+    - VM
+    - amd64
+  rules:
+    - !reference [.default_rules, rules]
+  interruptible: true
+  variables:
+    OPENQA_BRANCH: !reference [.openqa_base, variables, OPENQA_BRANCH]
+    OPENQA_PROJECT_DIR: !reference [.openqa_base, variables, OPENQA_PROJECT_DIR]
+    # Ensure this isn't included in the BuildStream build
+    OPENQA_FRAMEWORK_DIR: /tmp/openqa-framework
+  before_script:
+    - sudo pacman --sync --refresh --needed --noconfirm uv
+    - sudo install --directory --owner="$(id --user)" /var/lib/kde-linux-openqa
+    - mkdir --parents ~/.config
+    - curl --fail --silent --show-error --output ~/.config/buildstream.conf https://invent.kde.org/packaging/kde-buildstream/-/raw/master/buildstream.conf.readable
+    - !reference [.openqa_base, before_script]
+  script:
+    - ./setup.sh ./qa unit-build --project-dir "$OPENQA_PROJECT_DIR"
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - openqa-artifacts/

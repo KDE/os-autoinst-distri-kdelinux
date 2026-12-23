@@ -105,7 +105,17 @@ class UnitManifest:
     source: str
     branch: str
     tests: tuple[Test, ...]
-    flatpak_bundle: Path
+    # Exactly one of these is set.
+    flatpak_bundle: Path | None
+    element: str | None
+
+    @property
+    def install_tree(self) -> Path | None:
+        """A tarball of the built BuildStream element."""
+        if self.element is None:
+            return None
+
+        return self.project_dir / "openqa-artifacts" / "install.tar"
 
     @classmethod
     def load(cls, project_dir: Path, test_root: Path) -> UnitManifest:
@@ -116,11 +126,21 @@ class UnitManifest:
         unit = _unit_table(data.get("unit"), "unit")
         harness = _unit_table(unit.get("harness"), "unit.harness")
 
-        bundle_path = _validate_string(unit, "flatpak-bundle", "unit")
-        flatpak_bundle = project_dir / bundle_path
+        if ("flatpak-bundle" in unit) == ("buildstream-element" in unit):
+            raise ValueError(
+                "unit requires either 'flatpak-bundle' or 'buildstream-element'"
+            )
 
-        if not flatpak_bundle.is_file():
-            raise FileNotFoundError(flatpak_bundle)
+        flatpak_bundle = element = None
+
+        if "buildstream-element" in unit:
+            element = _validate_string(unit, "buildstream-element", "unit")
+        else:
+            bundle_path = _validate_string(unit, "flatpak-bundle", "unit")
+            flatpak_bundle = project_dir / bundle_path
+
+            if not flatpak_bundle.is_file():
+                raise FileNotFoundError(flatpak_bundle)
 
         source = _validate_string(harness, "source", "unit.harness")
         branch = _validate_string(harness, "branch", "unit.harness")
@@ -133,6 +153,7 @@ class UnitManifest:
             branch=branch,
             tests=tests,
             flatpak_bundle=flatpak_bundle,
+            element=element,
         )
 
 

@@ -71,26 +71,27 @@ def stage_unit_suite(
     tests = list(harness.pre)
 
     # Generate a test that runs before the app's tests to install its flatpak
-    # bundle.
-    install_test = Test(
-        path=Path("unit/install_flatpak.py"),
-        kind=TestKind.OPENQA,
-        user="installed",
-        timeout=600,
-        fatal=True,
-    )
+    # bundle. Install trees are a part of the sysext, so they need no installing.
+    if unit.flatpak_bundle is not None:
+        install_test = Test(
+            path=Path("unit/install_flatpak.py"),
+            kind=TestKind.OPENQA,
+            user="installed",
+            timeout=600,
+            fatal=True,
+        )
 
-    # The OS might not have the app's runtime, so make sure it can be downloaded.
-    command = (
-        "flatpak remote-add --user --if-not-exists flathub "
-        "https://dl.flathub.org/repo/flathub.flatpakrepo && "
-        f"flatpak install --user --noninteractive --bundle {UNIT_FLATPAK_BUNDLE}"
-    )
-    installer = tests_dir / install_test.path
-    installer.parent.mkdir(exist_ok=True)
-    installer.write_text(_render_wrapper(install_test, command=command))
+        # The OS might not have the app's runtime, so make sure it can be downloaded.
+        command = (
+            "flatpak remote-add --user --if-not-exists flathub "
+            "https://dl.flathub.org/repo/flathub.flatpakrepo && "
+            f"flatpak install --user --noninteractive --bundle {UNIT_FLATPAK_BUNDLE}"
+        )
+        installer = tests_dir / install_test.path
+        installer.parent.mkdir(exist_ok=True)
+        installer.write_text(_render_wrapper(install_test, command=command))
 
-    tests.append(install_test)
+        tests.append(install_test)
 
     # Give the app its own paths in the CASEDIR and the sysext.
     if unit.tests:
