@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: None
+
+spec:
+  inputs:
+    bucket:
+      description: Bucket on s3.kde.org holding the artifacts captured by the flows
+    matrix:
+      description: parallel:matrix of the flows to run as OPENQA_FLOW, along with the variables to set for them
+      type: array
+    needs:
+      description: Jobs providing the image to test, or an empty array to test the latest public image
+      type: array
+    publish_project:
+      description: Path of the project allowed to publish artifacts to the bucket, nothing is published if empty
+      default: ""
+---
+include:
+  - project: sysadmin/ci-utilities
+    file: /gitlab-templates/blocks/workflow.yml
+  - local: /gitlab-templates/blocks/openqa.yml
+
+# Runs flows from the project's openqa/tests.toml and manages published artifacts.
+.openqa_os_base:
+  extends: .openqa_base
+  variables:
+    # What is being tested, recorded with published artifacts and used to authorize publishing
+    TEST_REPOSITORY: $CI_PROJECT_URL.git
+    TEST_REVISION: $CI_COMMIT_SHA
+    TEST_REF_PROTECTED: $CI_COMMIT_REF_PROTECTED
+    TEST_PIPELINE_SOURCE: $CI_PIPELINE_SOURCE
+    ARTIFACT_BRANCH: $CI_COMMIT_REF_NAME
+    ARTIFACT_READ_URL: "https://s3.kde.org/$[[ inputs.bucket ]]"
+    ARTIFACT_UPLOAD_URL: "s3+https://s3.kde.org/$[[ inputs.bucket ]]"
+    ARTIFACT_TOKEN_URL: https://tokens.kde.org/minio/gitlab
+    ARTIFACT_PUBLISH_PROJECT: "$[[ inputs.publish_project ]]"
+    ARTIFACT_PUBLISH_REPOSITORY: "$CI_SERVER_URL/$[[ inputs.publish_project ]].git"
+  id_tokens:
+    MINIO_OIDC:
+      aud: https://tokens.kde.org
+
+openqa:
+  extends: .openqa_os_base
+  stage: test
+  needs: $[[ inputs.needs ]]
+  parallel:
+    matrix: $[[ inputs.matrix ]]
+  rules:
+    - if: $CI_MERGE_REQUEST_DRAFT == "true"
+      when: manual
+    - if: $CI_COMMIT_BRANCH =~ /^work\//
+      when: manual
+    - when: on_success
+  variables:
+    # Tells apart runs of the same flow with different variables on openQA
+    OPENQA_FLAVOR_SUFFIX: ""
+  script:
+    - ./setup.sh ./qa worker "$OPENQA_FLOW" --project-dir "$OPENQA_PROJECT_DIR" --flavor-suffix="$OPENQA_FLAVOR_SUFFIX"
+
+# Publish the artifacts captured by the flows once all of them pass and prune old ones.
+openqa-promote-artifacts:
+  extends: .openqa_os_base
+  stage: test
+  needs: [openqa]
+  resource_group: openqa-artifacts
+  rules:
+    - if: $CI_PROJECT_PATH != $ARTIFACT_PUBLISH_PROJECT || $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_REF_PROTECTED == "true"
+      when: on_success
+  script:
+    - ./setup.sh ./qa artifacts-promote
+
+# Drop the artifacts captured by the flows if any of them fails.
+openqa-discard-artifacts:
+  extends: .openqa_os_base
+  stage: test
+  needs: [openqa]
+  resource_group: openqa-artifacts
+  rules:
+    - if: $CI_PROJECT_PATH != $ARTIFACT_PUBLISH_PROJECT || $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_REF_PROTECTED == "true"
+      when: on_failure
+  script:
+    - ./setup.sh ./qa artifacts-discard

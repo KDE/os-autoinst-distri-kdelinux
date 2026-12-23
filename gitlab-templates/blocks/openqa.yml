@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: None
+
+# Common code of the openQA pipelines.
+.openqa_base:
+  image: s3.kde.org/ci-vm-images/suse-openqa-worker
+  tags:
+    - VM
+    - amd64
+  variables:
+    OPENQA_HOST_ADDR: openqa.kde.org
+    OPENQA_BRANCH: master
+    OPENQA_FRAMEWORK_DIR: $CI_PROJECT_DIR/openqa-framework
+    OPENQA_PROJECT_DIR: $CI_PROJECT_DIR
+    UPSTREAM_CI_PIPELINE_URL: $CI_PIPELINE_URL
+  # TODO the test runner will exchange this for an openQA API key once the token service supports
+  # it. Until then, OPENQA_API_KEY and OPENQA_API_SECRET have to be set as CI/CD variables.
+  id_tokens:
+    OPENQA_OIDC:
+      aud: https://tokens.kde.org
+  before_script:
+    - rm -rf "$CI_PROJECT_DIR/gitlab-artifacts"
+    - mkdir -p "$CI_PROJECT_DIR/gitlab-artifacts"
+    # The openQA worker writes results here as another user
+    - chmod 0777 "$CI_PROJECT_DIR/gitlab-artifacts"
+    - |
+      if [ "$OPENQA_FRAMEWORK_DIR" != "$CI_PROJECT_DIR" ]; then
+        rm -rf "$OPENQA_FRAMEWORK_DIR"
+        git clone --depth 1 --branch "$OPENQA_BRANCH" https://invent.kde.org/kde-linux/os-autoinst-distri-kdelinux.git "$OPENQA_FRAMEWORK_DIR"
+      fi
+    - cd "$OPENQA_FRAMEWORK_DIR"
+  artifacts:
+    expire_in: 4 weeks
+    when: always
+    paths:
+      - "gitlab-artifacts/*-results.xml"
+      - "**/gitlab-artifacts/worker.log"
+    reports:
+      junit: "gitlab-artifacts/*-results.xml"

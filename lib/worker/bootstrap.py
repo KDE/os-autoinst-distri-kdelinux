@@ -35,6 +35,8 @@ def start_worker() -> subprocess.Popen[bytes]:
     """Configures and starts the openQA worker daemon for CI and local worker runs."""
 
     host = os.environ["OPENQA_HOST_ADDR"]
+    # TODO the token service doesn't hand out openQA keys for the moment, so
+    # these have to be set as CI/CD variables.
     api_key = os.environ["OPENQA_API_KEY"]
     api_secret = os.environ["OPENQA_API_SECRET"]
     scheme = os.environ.get("OPENQA_SCHEME", "https")
@@ -89,6 +91,7 @@ def start_worker() -> subprocess.Popen[bytes]:
     runner_env.pop("VIRTUAL_ENV_PROMPT", None)
     runner_env.pop("PYTHONHOME", None)
     runner_env.pop("MINIO_OIDC", None)
+    runner_env.pop("OPENQA_OIDC", None)
 
     path_parts = runner_env.get("PATH", "").split(os.pathsep)
     path_parts.remove(str(Path(sys.executable).parent))

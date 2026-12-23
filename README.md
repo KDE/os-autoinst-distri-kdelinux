@@ -128,7 +128,8 @@ with `--var NAME=VALUE`. For example, `--var FDE_INSTALL=1` tells the
 KDE Linux install tests to use full-disk encryption.
 
 A flow's `defaults` table supplies string values for names declared in
-`variables`. Values passed via `--var` override those defaults.
+`variables`. Environment variables
+with a declared name override those defaults, and values passed via `--var` override both.
 
 ### Reusable artifacts
 
@@ -181,7 +182,7 @@ artifact.push = [{ name = "rolling-system", after = "upgrade-system" }]
 Only the first suite can be replaced, with at most one pull per flow. Artifact
 names can only contain letters, digits, underscores, or hyphens, and must be unique.
 
-The `promote-artifacts` job in CI waits for all test flows to pass to promote 
+The `openqa-promote-artifacts` job in CI waits for all test flows to pass to promote 
 pending artifacts, so broken artifacts are not used for later testing. Failed
 CI discards pending artifacts that did not pass testing.
 
@@ -259,14 +260,14 @@ pipelines, forks, and downstream consumers.
 
 | Variable | Meaning |
 |---|---|
-| `CI_COMMIT_REF_PROTECTED` | GitLab's protected status for the framework branch. Must be `true`. |
-| `TEST_REF_PROTECTED` | Forwarded from the tested repository's `CI_COMMIT_REF_PROTECTED` by its trigger job. Must also be `true` |
-| `TEST_PIPELINE_SOURCE` | Forwarded from the tested repository's `CI_PIPELINE_SOURCE`. Merge request pipelines cannot publish. |
-| `ARTIFACT_PUBLISH_PROJECT` | GitLab project path of the authorized framework instance. |
+| `CI_COMMIT_REF_PROTECTED` | GitLab's protected status for the branch running the pipeline. Must be `true`. |
+| `TEST_REF_PROTECTED` | The tested repository's `CI_COMMIT_REF_PROTECTED`. Must also be `true`. |
+| `TEST_PIPELINE_SOURCE` | The tested repository's `CI_PIPELINE_SOURCE`. Merge request pipelines cannot publish. |
+| `ARTIFACT_PUBLISH_PROJECT` | GitLab project path allowed to publish. Set by the `publish_project` input of `openqa.yml`. |
 | `ARTIFACT_PUBLISH_REPOSITORY` | Authorized `TEST_REPOSITORY` URL. |
 | `ARTIFACT_BRANCH` | Source project's branch, defaults to `master`.|
-| `ARTIFACT_READ_URL` | Public artifact base URL, defaults to `https://s3.kde.org/kde-linux-qa`. |
-| `ARTIFACT_UPLOAD_URL` | Artifact s3 write destination, defaults to `s3+https://s3.kde.org/kde-linux-qa`. Must be the same tree as the read URL. |
+| `ARTIFACT_READ_URL` | Public artifact base URL, set from the mandatory `bucket` input of `openqa.yml`. Defaults to `https://s3.kde.org/kde-linux-qa`. |
+| `ARTIFACT_UPLOAD_URL` | Artifact s3 write destination, set from the same input. Must be the same tree as the read URL. |
 | `ARTIFACT_TOKEN_URL` | OIDC credential-exchange endpoint, required for S3 credential writes. |
 
 Promote artifacts with `./qa artifacts-promote`, which also applies retention.
@@ -401,26 +402,54 @@ PYTHONPATH=. TEST_WITH_CLEAN_HOME=0 TEST_WITH_VIDEO_RECORDER=0 \
 
 ### Integration with GitLab CI
 
-The pipeline has three stages: `validate`, `test`, and `promote`.
+The CI jobs are templates in [gitlab-templates](gitlab-templates),
+which clone this repository to run tests in the project's pipeline:
 
-| Stage | What it does |
+| Template | What it does |
 |---|---|
-| validate | runs [REUSE](https://reuse.software/) license compliance linting. This is skipped when the pipeline is triggered from another project. |
-| test | runs plain and FDE install, upgrade, and rolling-upgrade flows as a parallel matrix against the hosted openQA server. |
-| promote | publishes and prunes artifacts on test success, discards them otherwise. This only runs when publishing artifacts is available. |
+| `openqa.yml` | Runs the flows in `tests.toml` against an OS image, then promotes or discards the captured artifacts. Used by [kde-linux](https://invent.kde.org/kde-linux/kde-linux) after each image build. |
 
-The test jobs use the upstream `openqa_worker` container image.
+This repository's pipeline uses `openqa.yml` to test changes to the framework against
+KDE Linux's `master` branch and latest public image.
 
-#### CI variables
+Setting `OPENQA_API_KEY` and `OPENQA_API_SECRET` as CI/CD variables is currently mandatory,
+as the token service doesn't provide openQA API keys yet. To change the branch of the test runner, set
+`OPENQA_BRANCH`.
 
-The following variables must be configured in the GitLab project settings, and should be marked as `masked` and `protected`:
+#### Testing an operating system image
 
-| Variable | What it's for |
-|---|---|
-| `OPENQA_API_KEY` | API key from the openQA web UI |
-| `OPENQA_API_SECRET` | Corresponding API secret |
+`openqa.yml` runs flows from the project's `openqa/tests.toml`. It has to be included on its own, as it takes
+[inputs](https://invent.kde.org/help/ci/inputs/_index.md), some of which are mandatory:
 
-`OPENQA_HOST_ADDR` is hardcoded in `.gitlab-ci.yml` and does not need to be set as a variable.
+```yaml
+include:
+  - project: kde-linux/os-autoinst-distri-kdelinux
+    file: /gitlab-templates/openqa.yml
+    inputs:
+      bucket: my-os-qa # on s3.kde.org
+      needs: [build-image]
+      matrix:
+        - OPENQA_FLOW: [install, upgrade]
+        - OPENQA_FLOW: [install, upgrade]
+          OPENQA_FLAVOR_SUFFIX: "-encrypted"
+          FDE_INSTALL: "1"
+```
+
+| Input | Mandatory | Meaning |
+|---|---|---|
+| `bucket` | yes | Bucket on s3.kde.org holding captured artifacts |
+| `matrix` | yes | [`parallel:matrix`](https://invent.kde.org/help/ci/yaml/_index.md#parallelmatrix) of the flows to run, see below |
+| `needs` | yes | Jobs providing the image. Use `[]` to test the latest public image. |
+| `publish_project` | no | Path of the project allowed to publish to the bucket. Adds the jobs `openqa-promote-artifacts` and `openqa-discard-artifacts` on its protected branches. |
+
+Each entry of `matrix` provides `OPENQA_FLOW` to the flows to run. It can also set any variable the flow declares in
+`variables`, like `FDE_INSTALL` above. When running a flow more than once, give each run its own `OPENQA_FLAVOR_SUFFIX`
+so they can be disambiguated on the [openQA webUI](https://openqa.kde.org/).
+
+The job building the image must pass it on as a
+[dotenv report](https://invent.kde.org/help/ci/variables/dotenv_variables.md) with `IMAGE_URL`, `VARIANT`,
+`CHANNEL_URL`, `STAGING_CHANNEL_URL` and `SYSUPDATE_PUBKEY_B64`. See the
+[KDE Linux repo](https://invent.kde.org/kde-linux/kde-linux) for implementation specifics.
 
 #### Job groups
 
@@ -435,30 +464,6 @@ after the manifest's `name` value:
 
 The names are derived from `name` in `tests.toml`. If a group doesn't
 exist, openQA will simply leave jobs ungrouped without any errors.
-
-#### Triggering from another project
-
-The pipeline is designed to be triggered from the [kde-linux](https://invent.kde.org/kde-linux/kde-linux) CI after a successful image build. When triggered this way, the REUSE lint job is skipped and both test jobs run automatically.
-
-The worker checks out `TEST_REPOSITORY` at `TEST_REVISION`, using the triggering
-KDE Linux commit or `master` for standalone runs.
-
-This works through a trigger job in KDE Linux's `.gitlab-ci.yml`:
-
-```yaml
-trigger-openqa:
-  stage: test
-  trigger:
-    project: kde-linux/os-autoinst-distri-kdelinux
-    branch: master
-    strategy: depend
-  variables:
-    TEST_REPOSITORY: ${CI_PROJECT_URL}.git
-    TEST_REVISION: $CI_COMMIT_SHA
-    TEST_REF_PROTECTED: $CI_COMMIT_REF_PROTECTED
-    TEST_PIPELINE_SOURCE: $CI_PIPELINE_SOURCE
-    ARTIFACT_BRANCH: $CI_COMMIT_REF_NAME
-```
 
 #### Running manually on a merge request
 
