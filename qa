@@ -322,7 +322,8 @@ if __name__ == "__main__":
     try:
         main()
     except OSError as error:
-        log.critical("Worker filesystem operation failed: %s", error)
+        # Show where s3fs errors come from if they have an empty message, as they throw OSError.
+        log.critical("Worker filesystem operation failed: %r", error, exc_info=True)
         raise SystemExit(1)
     except (JobFlowError, job.InvalidJobError, ArtifactError) as error:
         log.critical("Job flow failed: %s", error)

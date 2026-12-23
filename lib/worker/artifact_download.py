@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from lib.worker.artifact_bundle import PAYLOAD, Identity, verify_bundle
-from lib.worker.artifact_index import read_catalog
+from lib.worker.artifact_index import branch_key, read_catalog
 from lib.worker.test_manifest import VersionSelector
 
 
@@ -32,7 +32,7 @@ def find_artifact(
     target: str,
 ) -> Identity | None:
     """Find the newest matching artifact for a version selector."""
-    artifacts = read_catalog(store, identity.branch)
+    artifacts = read_catalog(store, branch_key(identity.branch))
     versions = sorted({key.split("/")[1] for key in artifacts})
 
     if selector == VersionSelector.PREVIOUS:

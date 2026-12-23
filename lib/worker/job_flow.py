@@ -709,13 +709,9 @@ def _run_resolved_jobs(
                     stage_bundle(
                         store,
                         artifact,
+                        identity,
                         pipeline=pipeline,
                         job=work_id,
-                    )
-
-                    logger.info(
-                        "Staged artifact %s for promotion after all QA passes",
-                        identity.key,
                     )
             except Exception:
                 discard_pending(

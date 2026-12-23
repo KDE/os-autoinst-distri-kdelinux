@@ -210,7 +210,7 @@ index.json
 <branch>/<build>/<artifact-name>/<configuration-hash>/disk.qcow2
 <branch>/<build>/<artifact-name>/<configuration-hash>/firmware.bin
 <branch>/<build>/<artifact-name>/<configuration-hash>/SHA256SUMS
-pending/<pipeline>/<job>/<bundle>/...
+pending/<pipeline>/<job>/index.json
 ```
 
 `<configuration-hash>` is the first 16 hexadecimal characters of a SHA256 hash
@@ -218,17 +218,17 @@ of the artifact configuration. This keeps images with different test configurati
 and the same build number separate.
 
 The root `index.json` lists branches. Each branch has one catalog listing its
-published artifacts, with paths relative to the branch:
+published artifacts:
 
 ```json
-{"artifacts": ["202612010001/install-system/ac433a7589f26d11"]}
+{"artifacts": ["master/202612010001/install-system/ac433a7589f26d11"]}
 ```
 
 This ensures that there are no S3 dependencies for simply reading artifacts.
 
-Uploads following individual test flows but gated on all test flows succeeding live
-in `pending/`. After all flows complete, artifacts in `pending/` are either promoted 
-or pruned, depending on flow success or failure.
+Uploads following individual test flows but gated on all test flows succeeding are
+listed in `pending/`, in the same format. After all flows complete, they are either
+added to the branch's catalog or deleted, depending on flow success or failure.
 
 Failed promotions keep pending uploads for retry. Use
 `./qa artifacts-discard` to remove them explicitly.
@@ -304,8 +304,8 @@ Spins up a local OpenQA webui and worker together.
    # For an encrypted install, add:
    #   --var FDE_INSTALL=1 --flavor-suffix=-encrypted
    ```
-   The mock uses `/artifacts/bucket` on a persistent volume, with uploads staged
-   under `pending/mock/<job>/<bundle>/`.
+   The mock uses `/artifacts/bucket` on a persistent volume, with uploads listed
+   under `pending/mock/<job>/`.
    Artifact behaviour otherwise behaves the same as in CI:
    ```bash
    ./qa artifacts-promote  # Run this after the whole batch passes.

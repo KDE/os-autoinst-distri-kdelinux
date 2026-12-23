@@ -38,11 +38,10 @@ def index_bytes(directories=(), files=()) -> bytes:
     )
 
 
-def read_catalog(store, branch: str) -> set[str]:
+def read_catalog(store, prefix: str) -> set[str]:
     """
-    Read a branch's published artifact paths and return keys.
+    Read a branch's or pending job's artifact paths and return keys.
     """
-    prefix = branch_key(branch)
     key = f"{prefix}/index.json"
     raw = store.get_bytes(key)
 
@@ -56,20 +55,18 @@ def read_catalog(store, branch: str) -> set[str]:
 
     for entry in entries:
         if not isinstance(entry, str) or not re.fullmatch(
-            r"[0-9]{12}/[\w-]+/[0-9a-f]{16}", entry,
+            r"[^/]+/[0-9]{12}/[\w-]+/[0-9a-f]{16}", entry,
         ):
             raise ArtifactError(f"Invalid artifact path in {key}: {entry!r}")
 
-    return {f"{prefix}/{entry}" for entry in entries}
+    return set(entries)
 
 
-def write_catalog(store, branch: str, artifacts: set[str]) -> None:
+def write_catalog(store, prefix: str, artifacts: set[str]) -> None:
     """
-    Write a catalog to artifact storage for a branch.
+    Write a catalog to artifact storage for a branch or pending job.
     """
-    prefix = branch_key(branch) + "/"
-    entries = sorted(key.removeprefix(prefix) for key in artifacts)
     store.put_bytes(
-        f"{prefix}index.json",
-        json_bytes({"artifacts": entries}),
+        f"{prefix}/index.json",
+        json_bytes({"artifacts": sorted(artifacts)}),
     )

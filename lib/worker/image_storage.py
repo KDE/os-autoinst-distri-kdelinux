@@ -15,6 +15,10 @@ from fsspec import AbstractFileSystem, filesystem
 from fsspec.implementations.http import HTTPFileSystem
 from fsspec.implementations.local import LocalFileSystem
 
+from lib.common.log import get_logger
+
+logger = get_logger(__name__)
+
 
 class ArtifactError(RuntimeError):
     pass
@@ -70,6 +74,8 @@ class ImageStorage:
         """
         Download an artifact from a location.
         """
+        logger.info("Downloading %s", key)
+
         try:
             self.fs.get_file(self._path(key), str(destination))
         except (OSError, ClientError) as error:
@@ -80,6 +86,7 @@ class ImageStorage:
         Push an artifact to a bucket or the mocked bucket directory.
         """
         path = self._path(key)
+        logger.info("Writing %s", key)
 
         if isinstance(self.fs, LocalFileSystem):
             # Publish local indexes atomically akin to an s3 object write.
@@ -102,19 +109,8 @@ class ImageStorage:
         """
         Upload a file to a bucket or the mocked bucket directory.
         """
+        logger.info("Uploading %s (%.1f MiB)", key, path.stat().st_size / 2**20)
         self.fs.put_file(str(path), self._path(key))
-
-    def copy(self, source: str, destination: str) -> None:
-        """
-        Copy a file within a bucket or the mocked bucket directory.
-        """
-        self.fs.cp_file(self._path(source), self._path(destination))
-
-    def delete(self, key: str) -> None:
-        try:
-            self.fs.rm_file(self._path(key))
-        except FileNotFoundError:
-            pass
 
     def find(self, prefix: str = "") -> list[str]:
         """
@@ -133,6 +129,8 @@ class ImageStorage:
         """
         Remove a directory tree.
         """
+        logger.info("Deleting %s", prefix)
+
         try:
             self.fs.rm(self._path(prefix), recursive=True)
         except FileNotFoundError:
@@ -175,6 +173,8 @@ def _upload_credentials() -> dict:
 
     if not token_url or not token:
         raise ArtifactError("S3 artifact writes require ARTIFACT_TOKEN_URL and MINIO_OIDC")
+
+    logger.info("Requesting S3 credentials from %s", token_url)
 
     try:
         response = requests.post(token_url, data={"token": token}, timeout=(15, 60))

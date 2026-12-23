@@ -8,13 +8,13 @@ than the configured retention period.
 
 import re
 
-from lib.worker.artifact_index import branch_key, write_catalog
+from lib.worker.artifact_index import write_catalog
 from lib.worker.image_storage import ArtifactError
 
 
 def prune_artifacts(
     store,
-    branch: str,
+    prefix: str,
     artifacts: set[str],
     retention: dict[str, int],
 ) -> int:
@@ -43,11 +43,12 @@ def prune_artifacts(
 
     # Stop advertising old artifacts in the catalog before deleting them,
     # so we don't leave broken leftovers.
-    write_catalog(store, branch, retained)
+    write_catalog(store, prefix, retained)
 
     # Find expired trees from storage (stuff not in the catalog) so we clean
-    # up everything even if previous prunes were interrupted.
-    prefix = branch_key(branch)
+    # up everything even if previous prunes were interrupted. Keep unlisted
+    # builds newer than the latest listed build, as they're probably yet to be
+    # published.
     expired = set()
 
     for path in store.find(prefix):
@@ -61,7 +62,8 @@ def prune_artifacts(
         if (
             name in retention
             and re.fullmatch(r"[0-9]{12}", version)
-            and version not in builds[name]
+            and len(builds[name]) == retention[name]
+            and version < min(builds[name])
         ):
             expired.add(f"{prefix}/{version}/{name}")
 

@@ -9,6 +9,7 @@ import shutil
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from lib.common.log import get_logger
 from lib.worker.artifact_index import (
     branch_key,
     decode_json,
@@ -16,12 +17,16 @@ from lib.worker.artifact_index import (
 )
 from lib.worker.image_storage import ArtifactError, json_bytes
 
+logger = get_logger(__name__)
+
 FORMAT_VERSION = 1
 PAYLOAD = ("disk.qcow2", "firmware.bin", "metadata.json")
 BUNDLE_FILES = (*PAYLOAD, "SHA256SUMS", "index.json")
 
 
 def digest(path: Path) -> str:
+    logger.info("Hashing %s", path.name)
+
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -195,6 +200,7 @@ def capture_bundle(
     destination: Path,
 ) -> None:
     """Copy the disk and firmware before the next suite."""
+    logger.info("Copying the disk and firmware to %s", destination)
     destination.mkdir(parents=True, exist_ok=False)
 
     shutil.copyfile(disk, destination / "disk.qcow2")

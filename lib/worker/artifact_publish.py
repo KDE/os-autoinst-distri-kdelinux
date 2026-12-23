@@ -4,15 +4,18 @@
 """Stage artifacts from successful test suites and promote them after all flows succeed."""
 
 import os
-import tempfile
-import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from lib.common.log import get_logger
 from lib.worker.artifact_bundle import BUNDLE_FILES, Identity
-from lib.worker.artifact_download import download_bundle
-from lib.worker.artifact_index import decode_json, index_bytes, read_catalog
+from lib.worker.artifact_index import (
+    branch_key,
+    decode_json,
+    index_bytes,
+    read_catalog,
+    write_catalog,
+)
 from lib.worker.artifact_prune import prune_artifacts
 from lib.worker.image_storage import ArtifactError, safe_key
 
@@ -51,26 +54,53 @@ def publishing_enabled() -> bool:
     )
 
 
-def stage_bundle(store, directory: Path, *, pipeline: str, job: str) -> None:
+def stage_bundle(
+    store,
+    directory: Path,
+    identity: Identity,
+    *,
+    pipeline: str,
+    job: str,
+) -> None:
     """
-    Upload a bundle that has been sealed and give it an index to mark it complete.
+    Upload a bundle that has been sealed to its final location and give it an
+    index in the pending tree.
     """
-    pending = safe_key(f"pending/{pipeline}/{job}/{directory.name}-{uuid.uuid4().hex}")
+    key = identity.key
+    pending = safe_key(f"pending/{pipeline}/{job}")
+
+    # A retried job must not overwrite an artifact that's already in use.
+    if key in read_catalog(store, branch_key(identity.branch)):
+        logger.info("Artifact %s is already published, skipping upload", key)
+        return
 
     try:
-        # index.json is the last entry in BUNDLE_FILES and marks a complete upload.
-        for name in BUNDLE_FILES[:-1]:
-            store.upload(directory / name, f"{pending}/{name}")
+        for name in BUNDLE_FILES:
+            store.upload(directory / name, f"{key}/{name}")
 
-        store.put_bytes(f"{pending}/index.json", (directory / "index.json").read_bytes())
+        write_catalog(store, pending, read_catalog(store, pending) | {key})
     except Exception:
-        store.delete_tree(pending)
+        store.delete_tree(key)
         raise
+
+    logger.info("Staged artifact %s for promotion after all QA passes", key)
+
+
+def _pending_artifacts(store, prefix: str) -> set[str]:
+    """
+    Return the keys of all artifacts listed under a pending prefix.
+    """
+    artifacts: set[str] = set()
+
+    for index in store.find(prefix):
+        artifacts |= read_catalog(store, index.removesuffix("/index.json"))
+
+    return artifacts
 
 
 def discard_pending(store, *, pipeline: str, job: str | None = None) -> None:
     """
-    Remove one job's uploads, or the whole pipeline's pending tree.
+    Remove the unpublished artifacts of one job or the whole pipeline.
     """
     prefix = f"pending/{pipeline}"
 
@@ -79,85 +109,39 @@ def discard_pending(store, *, pipeline: str, job: str | None = None) -> None:
 
     prefix = safe_key(prefix)
 
-    # Remove directory indexes first so we don't try to promote files
-    # that aren't actually there.
-    for key in store.find(prefix):
-        if key.endswith("/index.json"):
-            store.delete(key)
+    for key in _pending_artifacts(store, prefix):
+        if key not in read_catalog(store, key.split("/")[0]):
+            store.delete_tree(key)
 
+    # Remove the catalogs last so that an interrupted discard can be retried.
     store.delete_tree(prefix)
-
-
-def _verify_stored_bundle(
-    store,
-    source: str,
-) -> tuple[Identity, int]:
-    """
-    Verify artifact files, returning their identity and retention setting.
-    """
-    # Disks don't fit in /tmp, as this is usually a tmpfs.
-    with tempfile.TemporaryDirectory(
-        prefix="verify-artifact-",
-        dir="/var/tmp",
-    ) as temporary:
-        directory = Path(temporary)
-        identity = download_bundle(store, source, directory)
-        metadata = decode_json((directory / "metadata.json").read_bytes(), source)
-
-    keep = metadata.get("keep", 3)
-
-    if type(keep) is not int or keep < 1:
-        raise ArtifactError("Artifact retention must be a positive integer")
-
-    return identity, keep
 
 
 def promote(store, *, pipeline: str) -> int:
     """
-    Promote artifacts after all QA flows succeed.
+    Publish pending artifacts after all QA flows succeed by adding them to
+    their branch's catalog. CI jobs that do this must share a resource group,
+    this isn't safe to run concurrently.
     """
-    prefix = safe_key(f"pending/{pipeline}")
-    sources = sorted(
-        path.removesuffix("/index.json")
-        for path in store.find(prefix)
-        if path.endswith("/index.json")
-    )
-    completed: dict[str, str] = {}
+    pending = _pending_artifacts(store, safe_key(f"pending/{pipeline}"))
     catalogs: dict[str, set[str]] = {}
     retention: dict[str, dict[str, int]] = {}
+    logger.info("Found %d pending artifacts for pipeline %s", len(pending), pipeline)
 
-    # Verify all bundles before publishing them.
-    for source in sources:
-        identity, keep = _verify_stored_bundle(store, source)
-        key = identity.key
-        policy = retention.setdefault(identity.branch, {})
-        name = identity.artifact_name
+    for key in pending:
+        logger.info("Publishing %s", key)
+        branch, _, name, _ = key.split("/")
+        metadata = decode_json(store.get_bytes(f"{key}/metadata.json") or b"", key)
+        keep = metadata.get("keep", 3)
+        policy = retention.setdefault(branch, {})
 
-        if name in policy and policy[name] != keep:
+        if policy.setdefault(name, keep) != keep:
             raise ArtifactError(f"Conflicting artifact retention policies for {name}")
 
-        policy[name] = keep
+        if branch not in catalogs:
+            catalogs[branch] = read_catalog(store, branch)
 
-        # Reruns can stage several valid bundles for the same artifact key.
-        if key in completed:
-            continue
-
-        if identity.branch not in catalogs:
-            catalogs[identity.branch] = read_catalog(store, identity.branch)
-
-        # Keep an already published artifact, even if a fresh installation has
-        # different UUIDs or timestamps. Then validate before it's reused.
-        if key in catalogs[identity.branch]:
-            source = key
-
-        completed[key] = source
-        catalogs[identity.branch].add(key)
-
-    for key, source in completed.items():
-        if source != key:
-            # Copy the completed bundle index last.
-            for name in BUNDLE_FILES:
-                store.copy(f"{source}/{name}", f"{key}/{name}")
+        catalogs[branch].add(key)
 
     # Publish one catalog per branch, then clean up expired trees.
     for branch, artifacts in catalogs.items():
@@ -172,4 +156,4 @@ def promote(store, *, pipeline: str) -> int:
     store.put_bytes("index.json", index_bytes(directories=branches - {"pending"}))
 
     discard_pending(store, pipeline=pipeline)
-    return len(completed)
+    return len(pending)
