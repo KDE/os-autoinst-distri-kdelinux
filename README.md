@@ -266,12 +266,59 @@ pipelines, forks, and downstream consumers.
 | `ARTIFACT_PUBLISH_PROJECT` | GitLab project path allowed to publish. Set by the `publish_project` input of `openqa.yml`. |
 | `ARTIFACT_PUBLISH_REPOSITORY` | Authorized `TEST_REPOSITORY` URL. |
 | `ARTIFACT_BRANCH` | Source project's branch, defaults to `master`.|
-| `ARTIFACT_READ_URL` | Public artifact base URL, set from the mandatory `bucket` input of `openqa.yml`. Defaults to `https://s3.kde.org/kde-linux-qa`. |
+| `ARTIFACT_READ_URL` | Public artifact base URL, set from the mandatory `bucket` input of `openqa.yml`. Defaults to `https://s3.kde.org/kde-linux-qa` for OS flows, and to the harness's `artifact.url` for app unit tests. |
 | `ARTIFACT_UPLOAD_URL` | Artifact s3 write destination, set from the same input. Must be the same tree as the read URL. |
 | `ARTIFACT_TOKEN_URL` | OIDC credential-exchange endpoint, required for S3 credential writes. |
 
 Promote artifacts with `./qa artifacts-promote`, which also applies retention.
 Discard pending uploads with `./qa artifacts-discard`.
+
+### App unit tests
+
+An app checkout declares its tests in `openqa/unit_tests.toml`, along with the OS to run them on.
+
+```toml
+[unit]
+flatpak-bundle = "build/org.example.App.flatpak"
+tests = [
+    { path = "app_test.py", type = "python", user = "installed" },
+]
+
+[unit.harness]
+source = "https://invent.kde.org/kde-linux/kde-linux.git"
+branch = "master"
+```
+
+Test paths are relative to `openqa/tests/`, as per OS testing.
+
+`flatpak-bundle` is the path to the app's Flatpak bundle, relative to the app checkout. 
+The runner installs it for the test user after the harness's `pre` tests complete.
+
+`[unit.harness]` chooses the OS, by the repository and branch of its tests.
+
+That OS declares how to run app tests on it in the `[unit.harness]` of its own `tests.toml`.
+`artifact` is the installed system to start from, with `artifact.url` being where the OS publishes
+its artifacts. The `pre` and `post` tests run before and after those of the app.
+
+```toml
+[unit.harness]
+artifact.url = "https://s3.kde.org/kde-linux-qa"
+artifact.pull = "install-system"
+artifact.version = "latest"
+pre = [
+    { path = "common/bootup.py", type = "openqa" },
+    { path = "kdelinux/sddm/sddm_password_login.py", type = "openqa" },
+    { path = "common/basic_test.py", type = "python", fatal = true },
+    { path = "common/network.py", type = "python", fatal = true },
+]
+post = [
+    { path = "kdelinux/system/collect_logs.py", type = "selenium", override = "kdelinux/system/collect_logs.openqa.py", always_run = true },
+    { path = "common/shutdown.py", type = "openqa", always_run = true },
+]
+```
+
+`./qa unit` checks out the configured repository and branch, or uses a local
+checkout passed with `--harness-dir`.
 
 ### Running tests locally
 
@@ -343,6 +390,31 @@ Spins up a local OpenQA webui and worker together.
 
 `./qa-mock` passes any additional arguments to `podman-compose`, so `./qa-mock up -d` etc. all work.
 
+#### Mocking app unit tests
+
+If the mock bucket needs an `install-system` artifact, start the mock with
+the KDE Linux checkout using the steps above. Seed it from inside the container.
+
+```sh
+./qa flow install
+./qa artifacts-promote
+```
+
+Build the app and stage the payload declared in `openqa/unit_tests.toml`.
+From the framework checkout, start the mock with the app checkout mounted
+at `/test-project`.
+
+```sh
+TEST_PROJECT_SOURCE=/path/to/my-app ./qa-mock up -d --force-recreate
+./qa-mock enter
+```
+
+Inside the container, run `qa unit` to fetch the harness and test the app.
+
+```sh
+./qa unit
+```
+
 #### SSH into the SUT
 
 `./qa build-sysext` generates a temporary keypair for SSH authentication. The 
@@ -408,6 +480,7 @@ which clone this repository to run tests in the project's pipeline:
 | Template | What it does |
 |---|---|
 | `openqa.yml` | Runs the flows in `tests.toml` against an OS image, then promotes or discards the captured artifacts. Used by [kde-linux](https://invent.kde.org/kde-linux/kde-linux) after each image build. |
+| `openqa-unit.yml` | Runs the tests in `unit_tests.toml` against an app built in the same pipeline. |
 
 This repository's pipeline uses `openqa.yml` to test changes to the framework against
 KDE Linux's `master` branch and latest public image.
@@ -464,6 +537,37 @@ after the manifest's `name` value:
 
 The names are derived from `name` in `tests.toml`. If a group doesn't
 exist, openQA will simply leave jobs ungrouped without any errors.
+
+#### App unit tests in CI
+
+Include `openqa-unit.yml` and pass the job building the Flatpak as the mandatory `needs` input:
+
+```yaml
+include:
+  - project: sysadmin/ci-utilities
+    file:
+      - /gitlab-templates/flatpak.yml
+  - project: kde-linux/os-autoinst-distri-kdelinux
+    file: /gitlab-templates/openqa-unit.yml
+    inputs:
+      needs: [flatpak-amd64]
+
+flatpak-amd64:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - !reference [.flatpak-base, rules]
+```
+
+Overriding `rules` is necessary to test every merge request. By default, `flatpak.yml` only builds 
+the Flatpak automatically if a merge request changes its packaging or dependencies. Otherwise the job 
+is manual, and `openqa-unit` doesn't run until someone starts it.
+
+Then set `flatpak-bundle` in `openqa/unit_tests.toml` to the bundle saved by that job, which is
+`<project>.flatpak` by default.
+
+The chosen OS needs to have published the artifact its harness starts from.
+
+See [openqa-needler](https://invent.kde.org/sdk/openqa-needler) for an example.
 
 #### Running manually on a merge request
 

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: BSD-2-Clause
+# SPDX-FileCopyrightText: None
+
+spec:
+  inputs:
+    needs:
+      description: Job building the Flatpak to test
+      type: array
+---
+include:
+  - project: sysadmin/ci-utilities
+    file: /gitlab-templates/blocks/workflow.yml
+  - local: /gitlab-templates/blocks/openqa.yml
+
+openqa-unit:
+  extends: .openqa_base
+  stage: deploy
+  needs: $[[ inputs.needs ]]
+  rules:
+    - if: $CI_MERGE_REQUEST_DRAFT == "true"
+      when: manual
+      allow_failure: true
+    - if: $CI_COMMIT_BRANCH =~ /^work\//
+      when: manual
+      allow_failure: true
+    - when: on_success
+  script:
+    - ./setup.sh ./qa unit --project-dir "$OPENQA_PROJECT_DIR"
